@@ -5,31 +5,139 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Globalization::lstrcmpiW,
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, PCWSTR, Result, w},
 };
 
-const DISPLAY_TIME: Duration = Duration::from_millis(900);
+use crate::{
+    config::{Config, Theme},
+    render::{Frame, Renderer},
+};
+
+const REFRESH_THEME: u32 = WM_APP + 1;
+const REFRESH_MONITOR: u32 = WM_APP + 2;
+const FADE_TIMER: usize = 1;
+const FADE: Duration = Duration::from_millis(160);
+// Stay below one standard 15.625 ms Windows timer quantum. A 16 ms
+// request can otherwise round up to two quanta on an idle desktop.
+const FRAME_MS: u32 = 15;
+
+fn system_light() -> bool {
+    let read = |key: PCWSTR| {
+        let mut value = 0u32;
+        let mut bytes = size_of::<u32>() as u32;
+        // SAFETY: RRF_RT_REG_DWORD constrains the value to the supplied u32.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                key,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut bytes),
+            )
+        };
+        (status.is_ok() && bytes == 4 && value <= 1).then_some(value == 1)
+    };
+    read(w!("AppsUseLightTheme"))
+        .or_else(|| read(w!("SystemUsesLightTheme")))
+        .unwrap_or(false)
+}
+
+struct Geometry {
+    size: SIZE,
+    pos: POINT,
+    scale: f32,
+    dpi: u32,
+}
+
+fn geometry(work: RECT, dpi: u32, c: Config) -> Geometry {
+    let width = (work.right - work.left).max(1);
+    let height = (work.bottom - work.top).max(1);
+    let density = dpi as f64 / 96.0;
+    let scale = (c.scale_percent as f64 / 100.0)
+        .min(width as f64 / (100.0 * density))
+        .min(height as f64 / (60.0 * density));
+    let px = |dip: f64| (dip * scale * density).round() as i32;
+    let scale = scale as f32;
+    let size = SIZE {
+        cx: px(100.0).clamp(1, width),
+        cy: px(60.0).clamp(1, height),
+    };
+    let offset = |space: i32, percent: f32| {
+        let margin = px(12.0).min(space / 2);
+        margin + ((space - 2 * margin) as f32 * percent / 100.0).round() as i32
+    };
+    let pos = POINT {
+        x: work.left + offset(width - size.cx, c.pos_x_percent),
+        y: work.top + offset(height - size.cy, c.pos_y_percent),
+    };
+    Geometry {
+        size,
+        pos,
+        scale,
+        dpi,
+    }
+}
+
+fn placement(target: HWND, config: Config) -> Result<Geometry> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Query the monitor itself, since the foreground application can
+    // be DPI-unaware. Our process is per-monitor aware before any HWND exists.
+    unsafe {
+        let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return Err(Error::new(E_FAIL, "GetMonitorInfoW"));
+        }
+        let (mut x, mut y) = (0, 0);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)?;
+        Ok(geometry(info.rcWork, x, config))
+    }
+}
+
+fn opacity(maximum: u8, elapsed: Duration) -> u8 {
+    let remaining = 1.0 - (elapsed.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+    (255.0 * maximum as f32 / 100.0 * remaining * remaining).round() as u8
+}
+
+struct Visible {
+    target: HWND,
+    text: String,
+    frame: Frame,
+    pos: POINT,
+    // None pins a preview. A new layout replaces the entire transition.
+    deadline: Option<Instant>,
+    fading: bool,
+}
 
 pub struct Overlay {
     hwnd: HWND,
-    deadline: Option<Instant>,
+    renderer: Renderer,
+    config: Config,
+    visible: Option<Visible>,
 }
 
 impl Overlay {
     pub fn new() -> Result<Self> {
-        let name = w!("RustDev.LayoutOverlay");
-        // SAFETY: The class and callback live for the process lifetime. Create
-        // one invisible popup on the thread that runs the message loop.
+        let renderer = Renderer::new()?;
+        let name = w!("LangOSD.Overlay");
+        // SAFETY: No borrowed Rust pointers are installed in the window. The
+        // class callback lives for the process and is always called on this thread.
         unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc::<GdiRenderer>),
+                lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 lpszClassName: name,
                 ..Default::default()
@@ -55,211 +163,344 @@ impl Overlay {
                 Some(instance),
                 None,
             )?;
-            let overlay = Self {
+            Ok(Self {
                 hwnd,
-                deadline: None,
-            };
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), 224, LWA_ALPHA)?;
-            Ok(overlay)
+                renderer,
+                config: Config::default(),
+                visible: None,
+            })
         }
     }
 
-    pub fn show(&mut self, target: HWND, code: &str, pinned: bool) -> Result<()> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: The target is only used to query its monitor. The popup is
-        // owned by this thread and all calls that show or move it avoid activation.
-        unsafe {
-            let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return Err(Error::new(E_FAIL, "GetMonitorInfoW failed"));
-            }
-            let (mut dpi, mut vertical) = (96, 96);
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical).is_err() {
-                dpi = 96;
-            }
-            let (width, height) = (120 * dpi as i32 / 96, 72 * dpi as i32 / 96);
-            let r = info.rcWork;
-            let x = r.left + (r.right - r.left - width) / 2;
-            let y = r.top + (r.bottom - r.top) * 2 / 3 - height / 2;
-            SetWindowTextW(self.hwnd, &HSTRING::from(code))?;
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )?;
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = UpdateWindow(self.hwnd);
-            trace!(
-                "[show] {code} target={target:?} x={x} y={y} size={width}x{height} pinned={pinned}"
-            );
+    pub fn update_config(&mut self, config: Config) -> Result<()> {
+        self.config = config.validated();
+        self.refresh()
+    }
+
+    pub fn set_preview(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            // SAFETY: The transient foreground handle is only a monitor hint.
+            self.display(unsafe { GetForegroundWindow() }, "UK", true)?;
+        } else if self.visible.as_ref().is_some_and(|v| v.deadline.is_none()) {
+            self.hide();
         }
-        self.deadline = (!pinned).then(|| Instant::now() + DISPLAY_TIME);
         Ok(())
     }
 
-    pub fn hide_if_due(&mut self) {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.deadline = None;
-            // SAFETY: This popup is never activated and remains valid while hidden.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            trace!("[hide]");
+    pub fn show(&mut self, target: HWND, code: &str) -> Result<()> {
+        if self.visible.as_ref().is_some_and(|v| v.deadline.is_none()) {
+            return Ok(());
         }
+        self.display(target, code, false)
+    }
+
+    fn render(&self, target: HWND, text: &str) -> Result<(Frame, POINT)> {
+        let c = self.config;
+        let g = placement(target, c)?;
+        let light = match c.theme {
+            Theme::System => system_light(),
+            Theme::Dark => false,
+            Theme::Light => true,
+        };
+        trace!(
+            "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
+            g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
+        );
+        let frame =
+            self.renderer
+                .draw(text, g.size, g.dpi, g.scale, c.corner_radius_percent, light)?;
+        Ok((frame, g.pos))
+    }
+
+    fn display(&mut self, target: HWND, text: &str, pinned: bool) -> Result<()> {
+        let (frame, pos) = self.render(target, text)?;
+        frame.present(
+            self.hwnd,
+            pos,
+            opacity(self.config.opacity_percent, Duration::ZERO),
+        )?;
+        // SAFETY: SWP_NOACTIVATE applies even on the very first show. No
+        // SetLayeredWindowAttributes call may interfere with per-pixel alpha.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )?;
+        }
+        let ms = self.config.duration_ms;
+        let deadline = (!pinned).then(|| Instant::now() + Duration::from_millis(ms.into()));
+        self.visible = Some(Visible {
+            target,
+            text: text.into(),
+            frame,
+            pos,
+            deadline,
+            fading: false,
+        });
+        if pinned {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
+            }
+        } else {
+            self.arm(ms)?;
+        }
+        trace!("[show] {text} pinned={pinned}");
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        if let Some(v) = &self.visible {
+            let (frame, pos) = self.render(v.target, &v.text)?;
+            let elapsed = v.deadline.map_or(Duration::ZERO, |t| t.elapsed());
+            frame.present(
+                self.hwnd,
+                pos,
+                opacity(self.config.opacity_percent, elapsed),
+            )?;
+            if let Some(v) = &mut self.visible {
+                v.frame = frame;
+                v.pos = pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn arm(&mut self, delay: u32) -> Result<()> {
+        // SAFETY: Reusing the HWND/ID replaces any outstanding fade timer.
+        if unsafe { SetTimer(Some(self.hwnd), FADE_TIMER, delay, None) } == 0 {
+            let error = Error::from_thread();
+            self.hide();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let Some(v) = &mut self.visible else {
+            return Ok(());
+        };
+        let Some(deadline) = v.deadline else {
+            return Ok(());
+        };
+        // A queued WM_TIMER can belong to a previous layout. Recheck wall time.
+        let now = Instant::now();
+        if now < deadline {
+            return self.arm((deadline - now).as_millis().max(1) as u32);
+        }
+        let elapsed = now - deadline;
+        if elapsed >= FADE {
+            self.hide();
+            return Ok(());
+        }
+        let alpha = opacity(self.config.opacity_percent, elapsed);
+        if let Err(error) = v.frame.present(self.hwnd, v.pos, alpha) {
+            self.hide();
+            return Err(error);
+        }
+        trace!("[fade] alpha={alpha}");
+        if !v.fading {
+            v.fading = true;
+            self.arm(FRAME_MS)?;
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        // SAFETY: No callback holds a reference to the frame being released.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.visible = None;
+        trace!("[hide]");
+    }
+
+    pub fn handle(&mut self, msg: &MSG) -> Result<bool> {
+        if msg.hwnd != self.hwnd {
+            return Ok(false);
+        }
+        match msg.message {
+            REFRESH_THEME if self.config.theme == Theme::System => self.refresh()?,
+            REFRESH_THEME => (),
+            REFRESH_MONITOR => self.refresh()?,
+            WM_TIMER if msg.wParam.0 == FADE_TIMER => self.tick()?,
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        // SAFETY: The owner lives on the creating thread.
+        // SAFETY: DestroyWindow also removes the window timer on the owner thread.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-trait Renderer {
-    fn paint(window: HWND, text: &mut [u16]);
-}
-
-unsafe extern "system" fn window_proc<R: Renderer>(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            // The window owns the UTF-16 copy. No borrowed Rust state survives
-            // across reentrant messages, including those sent during creation.
-            let mut text = [0; 16];
-            let len = unsafe { GetWindowTextW(hwnd, &mut text) };
-            R::paint(hwnd, &mut text[..len as usize]);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
-        // SAFETY: Forward the original parameters unchanged.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    }
-}
-
-struct GdiRenderer;
-
-impl Renderer for GdiRenderer {
-    fn paint(window: HWND, text: &mut [u16]) {
-        let mut paint = PAINTSTRUCT::default();
-        let mut rect = RECT::default();
-        // SAFETY: Pair BeginPaint/EndPaint on this WM_PAINT. DC_BRUSH is
-        // borrowed. Restore the old font before deleting the one we created.
-        unsafe {
-            let dc = BeginPaint(window, &mut paint);
-            if !dc.is_invalid() && GetClientRect(window, &mut rect).is_ok() {
-                SetDCBrushColor(dc, COLORREF(0x00262220));
-                FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, COLORREF(0x00ffffff));
-                let font = CreateFontW(
-                    -rect.bottom / 2,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0,
-                    w!("Segoe UI"),
-                );
-                let old = if font.is_invalid() {
-                    HGDIOBJ::default()
-                } else {
-                    SelectObject(dc, font.into())
-                };
-                DrawTextW(
-                    dc,
-                    text,
-                    &mut rect,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-                );
-                if !old.is_invalid() {
-                    SelectObject(dc, old);
-                }
-                if !font.is_invalid() {
-                    let _ = DeleteObject(font.into());
-                }
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Post a value-only message to avoid borrowing Overlay reentrantly
+    // from calls such as UpdateLayeredWindow or a synchronous settings broadcast.
+    unsafe {
+        let refresh = match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_SETTINGCHANGE
+                if lp.0 != 0
+                    && lstrcmpiW(PCWSTR(lp.0 as *const u16), w!("ImmersiveColorSet")) == 0 =>
+            {
+                REFRESH_THEME
             }
-            let _ = EndPaint(window, &paint);
-        }
+            WM_THEMECHANGED => REFRESH_THEME,
+            WM_DPICHANGED | WM_DISPLAYCHANGE => REFRESH_MONITOR,
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        };
+        let _ = PostMessageW(Some(hwnd), refresh, WPARAM(0), LPARAM(0));
+        LRESULT(0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
-    use windows::Win32::Foundation::POINT;
 
     #[test]
-    #[ignore = "shows the overlay on an interactive Windows desktop"]
+    fn safe_margin_even_on_negative_coordinates() {
+        let work = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 840,
+        };
+        for dpi in [96, 120, 144, 192] {
+            for scale in [75, 100, 130, 150] {
+                for p in [0.0, 50.0, 100.0] {
+                    let g = geometry(
+                        work,
+                        dpi,
+                        Config {
+                            scale_percent: scale,
+                            pos_x_percent: p,
+                            pos_y_percent: p,
+                            ..Config::default()
+                        },
+                    );
+                    let margin = ((12 * u32::from(scale) * dpi + 4800) / 9600) as i32;
+                    assert!(g.pos.x >= work.left + margin && g.pos.y >= work.top + margin);
+                    assert!(g.pos.x + g.size.cx <= work.right - margin);
+                    assert!(g.pos.y + g.size.cy <= work.bottom - margin);
+                    if p == 100.0 {
+                        assert_eq!(g.pos.x + g.size.cx, work.right - margin);
+                        assert_eq!(g.pos.y + g.size.cy, work.bottom - margin);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quadratic_fade_is_monotone_and_bounded() {
+        assert_eq!(opacity(92, Duration::ZERO), 235);
+        assert_eq!(opacity(100, FADE / 2), 64);
+        assert_eq!(opacity(100, FADE), 0);
+        assert_eq!(opacity(100, FADE * 3), 0);
+        let mut prev = 255;
+        for ms in 0..=165 {
+            let alpha = opacity(100, Duration::from_millis(ms));
+            assert!(alpha <= prev);
+            prev = alpha;
+        }
+    }
+
+    fn pump(osd: &mut Overlay, ms: u64) -> Result<()> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut msg = MSG::default();
+        while Instant::now() < end {
+            // SAFETY: Only dispatch messages from the current test thread.
+            unsafe {
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if !osd.handle(&msg)? {
+                        DispatchMessageW(&msg);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opens a real layered window on the interactive desktop"]
     fn desktop_smoke() -> Result<()> {
-        let mut osd = Overlay::new()?;
-        // SAFETY: Query only the live popup and the foreground HWND during this test.
+        // SAFETY: This thread owns the window. The string sent with
+        // WM_SETTINGCHANGE is static and remains live through SendMessageW.
         unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut osd = Overlay::new()?;
             let target = GetForegroundWindow();
-            osd.show(target, "UK", true)?;
+            osd.set_preview(true)?;
+            assert_eq!(target, GetForegroundWindow());
             assert!(IsWindowVisible(osd.hwnd).as_bool());
-            assert_eq!(GetForegroundWindow(), target);
-            assert_ne!(target, osd.hwnd);
-            let mut rect = RECT::default();
-            GetWindowRect(osd.hwnd, &mut rect)?;
+            let mut r = RECT::default();
+            GetWindowRect(osd.hwnd, &mut r)?;
             let point = POINT {
-                x: (rect.left + rect.right) / 2,
-                y: (rect.top + rect.bottom) / 2,
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
             };
             assert_ne!(WindowFromPoint(point), osd.hwnd);
-            assert_eq!(
-                MonitorFromWindow(osd.hwnd, MONITOR_DEFAULTTONEAREST),
-                MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)
-            );
             assert_eq!(
                 SendMessageW(osd.hwnd, WM_MOUSEACTIVATE, None, None).0,
                 MA_NOACTIVATE as isize
             );
-            sleep(Duration::from_millis(1000));
-            osd.hide_if_due();
+            pump(&mut osd, 50)?;
+            let pixels = |o: &Overlay| o.visible.as_ref().unwrap().frame.pixels().as_ptr();
+            let before = pixels(&osd);
+            SendMessageW(
+                osd.hwnd,
+                WM_SETTINGCHANGE,
+                None,
+                Some(LPARAM(w!("ImmersiveColorSet").0 as isize)),
+            );
+            pump(&mut osd, 50)?;
+            assert_ne!(before, pixels(&osd));
+            let config = Config {
+                duration_ms: 300,
+                pos_y_percent: 25.0,
+                scale_percent: 130,
+                theme: Theme::Light,
+                ..Config::default()
+            };
+            osd.update_config(config)?;
+            let mut moved = RECT::default();
+            GetWindowRect(osd.hwnd, &mut moved)?;
+            assert!(moved.top < r.top && moved.right - moved.left > r.right - r.left);
+            pump(&mut osd, 500)?;
             assert!(IsWindowVisible(osd.hwnd).as_bool());
-            osd.show(target, "EN", false)?;
-            sleep(Duration::from_millis(550));
-            osd.show(target, "DE", false)?;
-            let mut buf = [0u16; 8];
-            let n = GetWindowTextW(osd.hwnd, &mut buf);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "DE");
-            sleep(Duration::from_millis(450));
-            osd.hide_if_due();
+            osd.set_preview(false)?;
+            assert!(!IsWindowVisible(osd.hwnd).as_bool());
+            osd.show(target, "EN")?;
+            let first = pixels(&osd);
+            pump(&mut osd, 380)?;
+            assert!(osd.visible.as_ref().unwrap().fading);
+            assert_eq!(first, pixels(&osd));
+            osd.show(target, "UK")?;
+            pump(&mut osd, 160)?;
+            let v = osd.visible.as_ref().unwrap();
+            assert_eq!(v.text, "UK");
+            assert!(!v.fading);
             assert!(IsWindowVisible(osd.hwnd).as_bool());
-            sleep(Duration::from_millis(500));
-            osd.hide_if_due();
+            pump(&mut osd, 400)?;
             assert!(!IsWindowVisible(osd.hwnd).as_bool());
         }
         Ok(())

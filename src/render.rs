@@ -1,0 +1,298 @@
+//! Direct2D draws into a top-down premultiplied BGRA surface.
+//! GDI only allocates the memory DC required by UpdateLayeredWindow.
+use std::{mem::size_of, ptr};
+
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, E_FAIL, HWND, POINT, RECT, SIZE},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+        },
+        UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
+    },
+    core::{BOOL, Error, PCWSTR, Result, w},
+};
+use windows_numerics::Vector2;
+
+pub struct Frame {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    size: SIZE,
+    #[cfg(test)]
+    bits: *mut u8,
+}
+
+impl Frame {
+    fn new(size: SIZE) -> Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = ptr::null_mut();
+        // SAFETY: The DIB owns its backing memory. Keep it selected for the
+        // lifetime of the frame, and undo partial construction on failure.
+        unsafe {
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                return Err(Error::new(E_FAIL, "CreateCompatibleDC"));
+            }
+            let previous = SelectObject(dc, bitmap.into());
+            if previous.is_invalid() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bitmap.into());
+                return Err(Error::new(E_FAIL, "SelectObject"));
+            }
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                size,
+                #[cfg(test)]
+                bits: bits.cast(),
+            })
+        }
+    }
+
+    pub fn present(&self, hwnd: HWND, position: POINT, alpha: u8) -> Result<()> {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: The entire DIB and all input structures outlive this call.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&position),
+                Some(&self.size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: Restore the borrowed original bitmap before deleting ours.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Renderer {
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    family: PCWSTR,
+}
+
+fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    let channel = |shift: u32| ((rgb >> shift) & 255) as f32 / 255.0;
+    D2D1_COLOR_F {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a,
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self> {
+        // SAFETY: Factories and all resulting COM objects stay on the UI thread.
+        // The family names are static NUL-terminated literals.
+        unsafe {
+            let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut fonts = None;
+            dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            let variable = w!("Segoe UI Variable Display");
+            let mut exists = BOOL(0);
+            if let Some(fonts) = fonts {
+                fonts.FindFamilyName(variable, &mut 0, &mut exists)?;
+            }
+            let family = if exists.as_bool() {
+                variable
+            } else {
+                w!("Segoe UI")
+            };
+            trace!("[font] variable_display={}", exists.as_bool());
+            Ok(Self {
+                d2d,
+                dwrite,
+                family,
+            })
+        }
+    }
+
+    pub fn draw(
+        &self,
+        text: &str,
+        size: SIZE,
+        dpi: u32,
+        scale: f32,
+        radius: u8,
+        light: bool,
+    ) -> Result<Frame> {
+        let frame = Frame::new(size)?;
+        let dpi = dpi as f32;
+        let width = size.cx as f32 * 96.0 / dpi;
+        let height = size.cy as f32 * 96.0 / dpi;
+        let bounds = RECT {
+            right: size.cx,
+            bottom: size.cy,
+            ..Default::default()
+        };
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let (bg, edge, fg) = if light {
+            (0xf7f7f8, color(0x000000, 0.12), 0x18191b)
+        } else {
+            (0x1e1f22, color(0xffffff, 0.14), 0xf3f4f6)
+        };
+        let shape = |inset: f32| {
+            let r = (height * 0.5 * (radius as f32 / 100.0) - inset).max(0.0);
+            D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inset,
+                    top: inset,
+                    right: width - inset,
+                    bottom: height - inset,
+                },
+                radiusX: r,
+                radiusY: r,
+            }
+        };
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: The DC remains bound to a live DIB until after EndDraw.
+        // All fallible resource creation precedes BeginDraw. Recreating the
+        // small DC target per new image also avoids retaining a lost target.
+        unsafe {
+            let target = self.d2d.CreateDCRenderTarget(&props)?;
+            target.BindDC(frame.dc, &bounds)?;
+            target.SetDpi(dpi, dpi);
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let background = target.CreateSolidColorBrush(&color(bg, 1.0), None)?;
+            let border = target.CreateSolidColorBrush(&edge, None)?;
+            let foreground = target.CreateSolidColorBrush(&color(fg, 1.0), None)?;
+            let format = self.dwrite.CreateTextFormat(
+                self.family,
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                30.0 * scale,
+                w!("en-US"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&text, &format, width, height)?;
+            // Center the visible uppercase glyphs, excluding line-leading and descender space.
+            let ink = layout.GetOverhangMetrics()?;
+            let snap = |dip: f32| (dip * dpi / 96.0).round() * 96.0 / dpi;
+            let origin = Vector2 {
+                x: snap((ink.left - ink.right) * 0.5),
+                y: snap((ink.top - ink.bottom) * 0.5),
+            };
+            target.BeginDraw();
+            target.Clear(Some(&color(0, 0.0)));
+            target.FillRoundedRectangle(&shape(0.0), &background);
+            target.DrawRoundedRectangle(&shape(0.5), &border, 1.0, None);
+            target.DrawTextLayout(origin, &layout, &foreground, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            target.EndDraw(None, None)?;
+        }
+        Ok(frame)
+    }
+}
+
+#[cfg(test)]
+impl Frame {
+    pub fn pixels(&self) -> &[u8] {
+        // SAFETY: EndDraw completed. No writer can access this top-down
+        // 32-bit bitmap while the borrowed slice is in use.
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.bits, (self.size.cx * self.size.cy * 4) as usize)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiplied_corners_and_centered_ink() -> Result<()> {
+        let renderer = Renderer::new()?;
+        for dpi in [96, 120, 144, 192] {
+            let w = (100 * dpi / 96) as i32;
+            let h = (60 * dpi / 96) as i32;
+            for light in [false, true] {
+                let frame = renderer.draw("UK", SIZE { cx: w, cy: h }, dpi, 1.0, 35, light)?;
+                let data = frame.pixels();
+                assert_eq!(&data[..4], &[0; 4]);
+                let bg = if light {
+                    [248, 247, 247, 255]
+                } else {
+                    [34, 31, 30, 255]
+                };
+                let i = (w * (h / 2) + w / 8) as usize * 4;
+                assert_eq!(&data[i..i + 4], &bg);
+                let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+                let mut partial = 0;
+                for (i, p) in data.as_chunks::<4>().0.iter().enumerate() {
+                    assert!(p[..3].iter().all(|&v| v <= p[3]), "not premultiplied {p:?}");
+                    if p[3] > 0 && p[3] < 255 {
+                        partial += 1;
+                    }
+                    if p[3] == 255 && (if light { p[0] < 90 } else { p[0] > 180 }) {
+                        let (x, y) = (i as i32 % w, i as i32 / w);
+                        left = left.min(x);
+                        top = top.min(y);
+                        right = right.max(x);
+                        bottom = bottom.max(y);
+                    }
+                }
+                trace!(
+                    "[pixels] dpi={dpi} light={light} partial={partial} ink={left},{top}..{right},{bottom}"
+                );
+                assert!(partial > 8);
+                assert!(right - left > w / 4 && bottom - top > h / 4);
+                assert!((left + right + 1 - w).abs() <= 4 && (top + bottom + 1 - h).abs() <= 4);
+            }
+        }
+        Ok(())
+    }
+}

@@ -4,8 +4,7 @@ use std::{env, process::ExitCode};
 
 use windows::{
     Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetForegroundWindow, GetMessageW, KillTimer, MSG, SetTimer,
-        TranslateMessage, WM_TIMER,
+        DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_TIMER,
     },
     core::{Error, Result},
 };
@@ -24,8 +23,10 @@ macro_rules! trace {
     }
 }
 
+mod config;
 mod detector;
 mod overlay;
+mod render;
 
 const POLL_MS: u32 = 60;
 
@@ -35,12 +36,12 @@ fn main() -> ExitCode {
         (None, None) => false,
         (Some(flag), None) if flag == "--preview" => true,
         _ => {
-            trace!("Usage: rust_dev.exe [--preview]");
+            trace!("Usage: langosd.exe [--preview]");
             return ExitCode::from(2);
         }
     };
 
-    match run(preview) {
+    match start(preview) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             trace!("[error] {error}");
@@ -49,13 +50,37 @@ fn main() -> ExitCode {
     }
 }
 
+fn start(preview: bool) -> Result<()> {
+    use windows::Win32::{System::Com::*, UI::HiDpi::*};
+    // SAFETY: Establish PMv2 before any window or COM initialization. Balance
+    // both S_OK and S_FALSE only after the render objects have been dropped.
+    unsafe {
+        if let Err(error) =
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            && !AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            )
+            .as_bool()
+        {
+            return Err(error);
+        }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let result = run(preview);
+    unsafe { CoUninitialize() };
+    result
+}
+
 fn run(preview: bool) -> Result<()> {
+    let config = config::load();
+    trace!("[config] {config:?}");
     let mut osd = overlay::Overlay::new()?;
+    osd.update_config(config)?;
     let mut detector = detector::Detector::default();
     let timer = if preview {
         trace!("[start] preview");
-        // SAFETY: We only use the borrowed handle to choose a monitor.
-        osd.show(unsafe { GetForegroundWindow() }, "UK", true)?;
+        osd.set_preview(true)?;
         None
     } else {
         trace!("[start] poll={POLL_MS}ms");
@@ -78,15 +103,19 @@ fn run(preview: bool) -> Result<()> {
         }
         if msg.message == WM_TIMER && msg.hwnd.is_invalid() && Some(msg.wParam.0) == timer {
             if let Some(change) = detector.poll()
-                && let Err(error) = osd.show(change.window, &change.code, false)
+                && let Err(error) = osd.show(change.window, &change.code)
             {
                 trace!("[error] show: {error}");
             }
-            osd.hide_if_due();
         } else {
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            match osd.handle(&msg) {
+                Ok(true) => (),
+                // Keep monitoring after a transient display/driver change.
+                Err(error) => trace!("[error] overlay: {error}"),
+                Ok(false) => unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                },
             }
         }
     }
