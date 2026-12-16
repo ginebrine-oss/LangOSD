@@ -13,7 +13,7 @@ pub enum Theme {
     Light,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub pos_x_percent: f32,
     pub pos_y_percent: f32,
@@ -22,6 +22,7 @@ pub struct Config {
     pub scale_percent: u16,
     pub opacity_percent: u8,
     pub theme: Theme,
+    pub font_family: String,
 }
 
 impl Default for Config {
@@ -34,6 +35,7 @@ impl Default for Config {
             scale_percent: 100,
             opacity_percent: 92,
             theme: Theme::System,
+            font_family: String::new(),
         }
     }
 }
@@ -54,6 +56,9 @@ impl Config {
         self.corner_radius_percent = self.corner_radius_percent.min(100);
         self.duration_ms = self.duration_ms.clamp(300, 3000);
         self.scale_percent = self.scale_percent.clamp(75, 150);
+        if self.font_family.len() > 1024 || self.font_family.chars().any(char::is_control) {
+            self.font_family.clear();
+        }
         self.opacity_percent = self.opacity_percent.clamp(40, 100);
         self
     }
@@ -88,6 +93,12 @@ impl Config {
         c.scale_percent = unsigned("scale_percent", c.scale_percent.into(), u16::MAX.into()) as u16;
         c.opacity_percent =
             unsigned("opacity_percent", c.opacity_percent.into(), u8::MAX.into()) as u8;
+        c.font_family = table
+            .get("font_family")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         c.theme = match table.get("theme").and_then(Value::as_str) {
             Some(s) if s.eq_ignore_ascii_case("dark") => Theme::Dark,
             Some(s) if s.eq_ignore_ascii_case("light") => Theme::Light,
@@ -96,8 +107,9 @@ impl Config {
         c.validated()
     }
 
-    fn encode(self) -> String {
-        let c = self.validated();
+    fn encode(&self) -> String {
+        let c = self.clone().validated();
+        let font = c.font_family.replace('\\', "\\\\").replace('"', "\\\"");
         let theme = match c.theme {
             Theme::System => "system",
             Theme::Dark => "dark",
@@ -105,7 +117,7 @@ impl Config {
         };
         format!(
             "pos_x_percent = {:?}\npos_y_percent = {:?}\ncorner_radius_percent = {}\n\
-            duration_ms = {}\nscale_percent = {}\nopacity_percent = {}\ntheme = \"{theme}\"\n",
+            duration_ms = {}\nscale_percent = {}\nopacity_percent = {}\ntheme = \"{theme}\"\nfont_family = \"{font}\"\n",
             c.pos_x_percent,
             c.pos_y_percent,
             c.corner_radius_percent,
@@ -166,6 +178,25 @@ fn save_to(path: &Path, config: &Config) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_font_is_validated_and_round_trips() {
+        assert!(Config::parse("font_family = false").font_family.is_empty());
+        assert!(
+            Config::parse("font_family = \"bad\\nfont\"")
+                .font_family
+                .is_empty()
+        );
+        assert_eq!(
+            Config::parse("font_family = ' Consolas '").font_family,
+            "Consolas"
+        );
+        let c = Config {
+            font_family: "München \\ \"Text\"".into(),
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&c.encode()), c);
+    }
 
     #[test]
     fn defaults_and_theme_round_trip() {

@@ -23,10 +23,14 @@ macro_rules! trace {
     }
 }
 
+mod autostart;
 mod config;
 mod detector;
+mod instance;
 mod overlay;
 mod render;
+mod settings_ui;
+mod tray;
 
 const POLL_MS: u32 = 60;
 
@@ -73,10 +77,23 @@ fn start(preview: bool) -> Result<()> {
 }
 
 fn run(preview: bool) -> Result<()> {
+    let _instance = if preview {
+        None
+    } else {
+        let Some(guard) = instance::enter()? else {
+            return Ok(());
+        };
+        Some(guard)
+    };
     let config = config::load();
     trace!("[config] {config:?}");
     let mut osd = overlay::Overlay::new()?;
-    osd.update_config(config)?;
+    osd.update_config(config.clone())?;
+    let mut settings = if preview {
+        None
+    } else {
+        Some(settings_ui::Settings::new(config)?)
+    };
     let mut detector = detector::Detector::default();
     let timer = if preview {
         trace!("[start] preview");
@@ -108,6 +125,16 @@ fn run(preview: bool) -> Result<()> {
                 trace!("[error] show: {error}");
             }
         } else {
+            if let Some(ui) = settings.as_mut() {
+                match ui.handle(&msg, &mut osd) {
+                    Ok(true) => continue,
+                    Ok(false) => (),
+                    Err(error) => {
+                        trace!("[error] settings: {error}");
+                        continue;
+                    }
+                }
+            }
             match osd.handle(&msg) {
                 Ok(true) => (),
                 // Keep monitoring after a transient display/driver change.

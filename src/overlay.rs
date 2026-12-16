@@ -29,7 +29,7 @@ const FADE: Duration = Duration::from_millis(160);
 // request can otherwise round up to two quanta on an idle desktop.
 const FRAME_MS: u32 = 15;
 
-fn system_light() -> bool {
+pub fn system_light() -> bool {
     let read = |key: PCWSTR| {
         let mut value = 0u32;
         let mut bytes = size_of::<u32>() as u32;
@@ -55,11 +55,10 @@ fn system_light() -> bool {
 struct Geometry {
     size: SIZE,
     pos: POINT,
-    scale: f32,
     dpi: u32,
 }
 
-fn geometry(work: RECT, dpi: u32, c: Config) -> Geometry {
+fn geometry(work: RECT, dpi: u32, c: &Config, required_width: f32) -> Geometry {
     let width = (work.right - work.left).max(1);
     let height = (work.bottom - work.top).max(1);
     let density = dpi as f64 / 96.0;
@@ -67,9 +66,10 @@ fn geometry(work: RECT, dpi: u32, c: Config) -> Geometry {
         .min(width as f64 / (100.0 * density))
         .min(height as f64 / (60.0 * density));
     let px = |dip: f64| (dip * scale * density).round() as i32;
-    let scale = scale as f32;
     let size = SIZE {
-        cx: px(100.0).clamp(1, width),
+        cx: ((required_width as f64 * density).ceil() as i32)
+            .max(px(100.0))
+            .clamp(1, width),
         cy: px(60.0).clamp(1, height),
     };
     let offset = |space: i32, percent: f32| {
@@ -80,15 +80,10 @@ fn geometry(work: RECT, dpi: u32, c: Config) -> Geometry {
         x: work.left + offset(width - size.cx, c.pos_x_percent),
         y: work.top + offset(height - size.cy, c.pos_y_percent),
     };
-    Geometry {
-        size,
-        pos,
-        scale,
-        dpi,
-    }
+    Geometry { size, pos, dpi }
 }
 
-fn placement(target: HWND, config: Config) -> Result<Geometry> {
+fn placement(target: HWND, config: &Config, required_width: f32) -> Result<Geometry> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -102,7 +97,7 @@ fn placement(target: HWND, config: Config) -> Result<Geometry> {
         }
         let (mut x, mut y) = (0, 0);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)?;
-        Ok(geometry(info.rcWork, x, config))
+        Ok(geometry(info.rcWork, x, config, required_width))
     }
 }
 
@@ -172,15 +167,23 @@ impl Overlay {
         }
     }
 
+    pub fn families(&self) -> Result<Vec<String>> {
+        self.renderer.families()
+    }
+
     pub fn update_config(&mut self, config: Config) -> Result<()> {
         self.config = config.validated();
         self.refresh()
     }
 
+    pub fn preview_on(&mut self, target: HWND) -> Result<()> {
+        self.display(target, "UK", true)
+    }
+
     pub fn set_preview(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             // SAFETY: The transient foreground handle is only a monitor hint.
-            self.display(unsafe { GetForegroundWindow() }, "UK", true)?;
+            self.preview_on(unsafe { GetForegroundWindow() })?;
         } else if self.visible.as_ref().is_some_and(|v| v.deadline.is_none()) {
             self.hide();
         }
@@ -195,8 +198,11 @@ impl Overlay {
     }
 
     fn render(&self, target: HWND, text: &str) -> Result<(Frame, POINT)> {
-        let c = self.config;
-        let g = placement(target, c)?;
+        let c = &self.config;
+        let (layout, width) =
+            self.renderer
+                .layout(text, &c.font_family, c.scale_percent as f32 / 100.0)?;
+        let g = placement(target, c, width)?;
         let light = match c.theme {
             Theme::System => system_light(),
             Theme::Dark => false,
@@ -206,9 +212,9 @@ impl Overlay {
             "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
             g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
         );
-        let frame =
-            self.renderer
-                .draw(text, g.size, g.dpi, g.scale, c.corner_radius_percent, light)?;
+        let frame = self
+            .renderer
+            .draw(&layout, g.size, g.dpi, c.corner_radius_percent, light)?;
         Ok((frame, g.pos))
     }
 
@@ -255,7 +261,13 @@ impl Overlay {
 
     fn refresh(&mut self) -> Result<()> {
         if let Some(v) = &self.visible {
-            let (frame, pos) = self.render(v.target, &v.text)?;
+            // The CLI preview can outlive the console that started it.
+            let anchor = if unsafe { IsWindow(Some(v.target)) }.as_bool() {
+                v.target
+            } else {
+                self.hwnd
+            };
+            let (frame, pos) = self.render(anchor, &v.text)?;
             let elapsed = v.deadline.map_or(Duration::ZERO, |t| t.elapsed());
             frame.present(
                 self.hwnd,
@@ -388,12 +400,13 @@ mod tests {
                     let g = geometry(
                         work,
                         dpi,
-                        Config {
+                        &Config {
                             scale_percent: scale,
                             pos_x_percent: p,
                             pos_y_percent: p,
                             ..Config::default()
                         },
+                        scale as f32,
                     );
                     let margin = ((12 * u32::from(scale) * dpi + 4800) / 9600) as i32;
                     assert!(g.pos.x >= work.left + margin && g.pos.y >= work.top + margin);

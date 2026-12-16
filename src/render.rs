@@ -106,6 +106,7 @@ pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     family: PCWSTR,
+    fonts: IDWriteFontCollection,
 }
 
 fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
@@ -129,9 +130,8 @@ impl Renderer {
             dwrite.GetSystemFontCollection(&mut fonts, false)?;
             let variable = w!("Segoe UI Variable Display");
             let mut exists = BOOL(0);
-            if let Some(fonts) = fonts {
-                fonts.FindFamilyName(variable, &mut 0, &mut exists)?;
-            }
+            let fonts = fonts.ok_or_else(|| Error::new(E_FAIL, "Font collection unavailable"))?;
+            fonts.FindFamilyName(variable, &mut 0, &mut exists)?;
             let family = if exists.as_bool() {
                 variable
             } else {
@@ -142,16 +142,84 @@ impl Renderer {
                 d2d,
                 dwrite,
                 family,
+                fonts,
             })
+        }
+    }
+
+    pub fn families(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        // SAFETY: DirectWrite supplies the family count and lengths in UTF-16
+        // units excluding the terminator. Prefer the English display name.
+        unsafe {
+            for i in 0..self.fonts.GetFontFamilyCount() {
+                let labels = self.fonts.GetFontFamily(i)?.GetFamilyNames()?;
+                let mut index = 0;
+                let mut exists = BOOL(0);
+                labels.FindLocaleName(w!("en-US"), &mut index, &mut exists)?;
+                if !exists.as_bool() {
+                    index = 0;
+                }
+                let len = labels.GetStringLength(index)? as usize;
+                let mut buffer = vec![0; len + 1];
+                labels.GetString(index, &mut buffer)?;
+                names.push(String::from_utf16_lossy(&buffer[..len]));
+            }
+        }
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+        Ok(names)
+    }
+
+    pub fn layout(&self, text: &str, family: &str, scale: f32) -> Result<(IDWriteTextLayout, f32)> {
+        let name = windows::core::HSTRING::from(family);
+        let mut exists = BOOL(0);
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: Both strings live through format/layout creation. The layout
+        // owns the glyph data and is reused for the final draw.
+        unsafe {
+            let face = if !family.is_empty()
+                && self
+                    .fonts
+                    .FindFamilyName(&name, &mut 0, &mut exists)
+                    .is_ok()
+                && exists.as_bool()
+            {
+                PCWSTR(name.as_ptr())
+            } else {
+                self.family
+            };
+            let format = self.dwrite.CreateTextFormat(
+                face,
+                &self.fonts,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                30.0 * scale,
+                w!("en-US"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let layout =
+                self.dwrite
+                    .CreateTextLayout(&text, &format, 100.0 * scale, 60.0 * scale)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let ink = layout.GetOverhangMetrics()?;
+            let width = metrics
+                .width
+                .max(metrics.layoutWidth + ink.left + ink.right);
+            let padding = 24.0 * scale;
+            Ok((layout, (100.0 * scale).max(width + 2.0 * padding)))
         }
     }
 
     pub fn draw(
         &self,
-        text: &str,
+        layout: &IDWriteTextLayout,
         size: SIZE,
         dpi: u32,
-        scale: f32,
         radius: u8,
         light: bool,
     ) -> Result<Frame> {
@@ -192,7 +260,6 @@ impl Renderer {
                 radiusY: r,
             }
         };
-        let text: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: The DC remains bound to a live DIB until after EndDraw.
         // All fallible resource creation precedes BeginDraw. Recreating the
         // small DC target per new image also avoids retaining a lost target.
@@ -204,21 +271,8 @@ impl Renderer {
             let background = target.CreateSolidColorBrush(&color(bg, 1.0), None)?;
             let border = target.CreateSolidColorBrush(&edge, None)?;
             let foreground = target.CreateSolidColorBrush(&color(fg, 1.0), None)?;
-            let format = self.dwrite.CreateTextFormat(
-                self.family,
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                30.0 * scale,
-                w!("en-US"),
-            )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let layout = self
-                .dwrite
-                .CreateTextLayout(&text, &format, width, height)?;
+            layout.SetMaxWidth(width)?;
+            layout.SetMaxHeight(height)?;
             // Center the visible uppercase glyphs, excluding line-leading and descender space.
             let ink = layout.GetOverhangMetrics()?;
             let snap = |dip: f32| (dip * dpi / 96.0).round() * 96.0 / dpi;
@@ -230,7 +284,7 @@ impl Renderer {
             target.Clear(Some(&color(0, 0.0)));
             target.FillRoundedRectangle(&shape(0.0), &background);
             target.DrawRoundedRectangle(&shape(0.5), &border, 1.0, None);
-            target.DrawTextLayout(origin, &layout, &foreground, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            target.DrawTextLayout(origin, layout, &foreground, D2D1_DRAW_TEXT_OPTIONS_NONE);
             target.EndDraw(None, None)?;
         }
         Ok(frame)
@@ -254,13 +308,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_selection_and_wide_layout() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let names = renderer.families()?;
+        assert!(!names.is_empty());
+        assert!(
+            names
+                .windows(2)
+                .all(|pair| pair[0].to_lowercase() < pair[1].to_lowercase())
+        );
+        assert_eq!(
+            renderer.layout("UK", "NonexistentLangOSDFont", 1.0)?.1,
+            renderer.layout("UK", "", 1.0)?.1
+        );
+        for scale in [0.75, 1.0, 1.5] {
+            for family in ["Consolas", "Segoe UI", "Impact"] {
+                let (layout, width) = renderer.layout("WW", family, scale)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                unsafe { layout.GetMetrics(&mut metrics)? };
+                assert!(width >= 100.0 * scale && width >= metrics.width + 48.0 * scale);
+            }
+            assert!(renderer.layout("WW", "Segoe UI", scale)?.1 > 100.0 * scale);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn premultiplied_corners_and_centered_ink() -> Result<()> {
         let renderer = Renderer::new()?;
         for dpi in [96, 120, 144, 192] {
             let w = (100 * dpi / 96) as i32;
             let h = (60 * dpi / 96) as i32;
             for light in [false, true] {
-                let frame = renderer.draw("UK", SIZE { cx: w, cy: h }, dpi, 1.0, 35, light)?;
+                let (layout, _) = renderer.layout("UK", "", 1.0)?;
+                let frame = renderer.draw(&layout, SIZE { cx: w, cy: h }, dpi, 35, light)?;
                 let data = frame.pixels();
                 assert_eq!(&data[..4], &[0; 4]);
                 let bg = if light {
