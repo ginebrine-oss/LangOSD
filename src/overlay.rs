@@ -130,6 +130,7 @@ pub struct Overlay {
     renderer: Renderer,
     config: Config,
     visible: Option<Visible>,
+    light: bool,
 }
 
 impl Overlay {
@@ -172,6 +173,7 @@ impl Overlay {
                 renderer,
                 config: Config::default(),
                 visible: None,
+                light: system_light(),
             })
         }
     }
@@ -228,7 +230,18 @@ impl Overlay {
             "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
             g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
         );
-        let frame = self.renderer.draw(&layout, g.size, g.dpi, c, light)?;
+        // draw builds a fresh software target each time. Retry one lost
+        // target immediately so the current notification is not dropped.
+        let draw = || self.renderer.draw(&layout, g.size, g.dpi, c, light);
+        let frame = match draw() {
+            Err(e) if e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET => {
+                warn!("Direct2D target lost; retrying once");
+                let frame = draw()?;
+                info!("Direct2D target recreated");
+                frame
+            }
+            result => result?,
+        };
         Ok((frame, g.pos))
     }
 
@@ -343,9 +356,32 @@ impl Overlay {
             return Ok(false);
         }
         match msg.message {
-            REFRESH_THEME if self.config.theme == Theme::System => self.refresh()?,
-            REFRESH_THEME => (),
-            REFRESH_MONITOR => self.refresh()?,
+            REFRESH_THEME => {
+                let light = system_light();
+                if self.light != light {
+                    self.light = light;
+                    info!("Windows theme: {}", if light { "Light" } else { "Dark" });
+                }
+                if self.config.theme == Theme::System {
+                    self.refresh()?;
+                }
+            }
+            REFRESH_MONITOR => {
+                self.refresh()?;
+                let reason = match msg.wParam.0 as u32 {
+                    WM_POWERBROADCAST => "Resume",
+                    WM_DISPLAYCHANGE => "Display change",
+                    _ => "DPI change",
+                };
+                info!(
+                    "{reason} | Direct2D target {}",
+                    if self.visible.is_some() {
+                        "recreated"
+                    } else {
+                        "will be created on next draw"
+                    }
+                );
+            }
             WM_TIMER if msg.wParam.0 == FADE_TIMER => self.tick()?,
             _ => return Ok(false),
         }
@@ -377,13 +413,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_THEMECHANGED => REFRESH_THEME,
             WM_DPICHANGED | WM_DISPLAYCHANGE => REFRESH_MONITOR,
+            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => REFRESH_MONITOR,
             WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         };
-        let _ = PostMessageW(Some(hwnd), refresh, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), refresh, WPARAM(msg as usize), LPARAM(0));
         LRESULT(0)
     }
 }

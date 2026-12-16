@@ -67,7 +67,14 @@ impl History {
                 if hkl == layout {
                     return false;
                 }
-                trace!("[change] {target:?} {hkl:?} -> {layout:?}");
+                // Only the class and opaque handle identify the foreground window.
+                info!(
+                    "Layout {} -> {} | {} | {:?}",
+                    language(hkl).as_deref().unwrap_or("??"),
+                    language(layout).as_deref().unwrap_or("??"),
+                    class_name(target.window),
+                    target.window
+                );
                 true
             }
             _ => {

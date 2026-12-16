@@ -5,7 +5,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, Result, w},
+    core::{Error, PCWSTR, Result, w},
 };
 
 const ICON_ID: u32 = 1;
@@ -13,6 +13,16 @@ pub const CALLBACK: u32 = WM_APP + 10;
 pub const RETRY: usize = 10;
 pub const SETTINGS: u32 = 1;
 pub const EXIT: u32 = 2;
+pub const LOGS: u32 = 3;
+fn populate(menu: HMENU) -> Result<()> {
+    // SAFETY: The caller owns the menu. Win32 copies the static labels.
+    unsafe {
+        AppendMenuW(menu, MF_STRING, SETTINGS as usize, w!("Settings"))?;
+        AppendMenuW(menu, MF_STRING, LOGS as usize, w!("Logs"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(menu, MF_STRING, EXIT as usize, w!("Exit"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Click {
@@ -68,7 +78,7 @@ pub fn icon(size: i32) -> Result<HICON> {
     }
 }
 
-pub struct Tray(NOTIFYICONDATAW);
+pub struct Tray(NOTIFYICONDATAW, std::cell::Cell<bool>);
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Result<Self> {
@@ -84,7 +94,7 @@ impl Tray {
         for (dst, unit) in data.szTip.iter_mut().zip("LangOSD".encode_utf16()) {
             *dst = unit;
         }
-        let tray = Self(data);
+        let tray = Self(data, std::cell::Cell::new(false));
         tray.restore();
         Ok(tray)
     }
@@ -96,9 +106,17 @@ impl Tray {
             if Shell_NotifyIconW(NIM_ADD, &self.0).as_bool()
                 || Shell_NotifyIconW(NIM_MODIFY, &self.0).as_bool()
             {
+                if self.1.replace(false) {
+                    info!("Tray icon restored after retry");
+                }
                 let _ = KillTimer(Some(self.0.hWnd), RETRY);
             } else {
-                SetTimer(Some(self.0.hWnd), RETRY, 2000, None);
+                if !self.1.replace(true) {
+                    warn!("Explorer unavailable; retrying tray icon");
+                }
+                if SetTimer(Some(self.0.hWnd), RETRY, 2000, None) == 0 {
+                    error!("Tray retry timer failed: {}", Error::from_thread());
+                }
             }
         }
     }
@@ -110,9 +128,7 @@ impl Tray {
         unsafe {
             let menu = CreatePopupMenu()?;
             let result = (|| {
-                AppendMenuW(menu, MF_STRING, SETTINGS as usize, w!("Settings"))?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(menu, MF_STRING, EXIT as usize, w!("Exit"))?;
+                populate(menu)?;
                 let mut pt = POINT::default();
                 GetCursorPos(&mut pt)?;
                 let _ = SetForegroundWindow(hwnd);
@@ -148,6 +164,24 @@ impl Drop for Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_menu_has_independent_logs_command() -> Result<()> {
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            populate(menu)?;
+            assert_eq!(GetMenuItemCount(Some(menu)), 4);
+            for (pos, id) in [(0, SETTINGS), (1, LOGS), (3, EXIT)] {
+                assert_eq!(GetMenuItemID(menu, pos), id);
+            }
+            assert_ne!(GetMenuState(menu, 2, MF_BYPOSITION) & MF_SEPARATOR.0, 0);
+            let mut label = [0; 16];
+            let n = GetMenuStringW(menu, LOGS, Some(&mut label), MF_BYCOMMAND);
+            assert_eq!(String::from_utf16_lossy(&label[..n as usize]), "Logs");
+            DestroyMenu(menu)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn log_skips_mouse_moves_in_both_protocols() {

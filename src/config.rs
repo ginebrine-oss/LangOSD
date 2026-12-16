@@ -151,7 +151,7 @@ impl Config {
 
     fn parse(text: &str) -> Self {
         let Ok(table) = text.trim_start_matches('\u{feff}').parse::<Table>() else {
-            trace!("[config] invalid TOML, using defaults without modifying file");
+            warn!("Invalid config.toml; using defaults without modifying the file");
             return Self::default();
         };
         let mut c = Self::default();
@@ -197,7 +197,33 @@ impl Config {
             Some(s) if s.eq_ignore_ascii_case("light") => Theme::Light,
             _ => Theme::System,
         };
-        c.validated()
+        let valid = c.clone().validated();
+        // Report known keys only. Never include the TOML text, unknown
+        // keys, or values supplied by the user in diagnostics.
+        let invalid = table.iter().any(|(key, v)| match key.as_str() {
+            "pos_x_percent" | "pos_y_percent" => v
+                .as_float()
+                .or_else(|| v.as_integer().map(|n| n as f64))
+                .is_none_or(|n| !(0.0..=100.0).contains(&n)),
+            "corner_radius_percent" | "duration_ms" | "scale_percent" | "opacity_percent" => {
+                v.as_integer().is_none_or(|n| n < 0)
+            }
+            "show_border" => !v.is_bool(),
+            "theme" => v.as_str().is_none_or(|s| {
+                !["dark", "light", "system"]
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(s))
+            }),
+            "font_family" => !v.is_str(),
+            "font_color" | "background_color" => v
+                .as_str()
+                .is_none_or(|s| !s.trim().is_empty() && parse_hex(s).is_none()),
+            _ => false,
+        });
+        if valid != c || invalid {
+            warn!("Invalid config values corrected in memory");
+        }
+        valid
     }
 
     fn encode(&self) -> String {
@@ -239,10 +265,10 @@ pub fn load() -> Config {
             let defaults = Config::default();
             if e.kind() == io::ErrorKind::NotFound {
                 if let Err(e) = save(&defaults) {
-                    trace!("[config] cannot create defaults: {e}");
+                    error!("Cannot create config.toml: {e}");
                 }
             } else {
-                trace!("[config] read failed: {e}, using defaults");
+                warn!("Cannot read config.toml: {e}; using defaults");
             }
             defaults
         }

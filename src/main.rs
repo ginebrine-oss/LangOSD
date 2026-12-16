@@ -9,24 +9,29 @@ use windows::{
     core::{Error, Result},
 };
 
-fn elapsed_ms() -> u128 {
-    use std::{sync::OnceLock, time::Instant};
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis()
-}
-
 macro_rules! trace {
     ($($arg:tt)*) => {
-        if cfg!(debug_assertions) {
-            eprintln!("{:>8}ms {}", crate::elapsed_ms(), format_args!($($arg)*));
+        if crate::logger::verbose() {
+            crate::logger::record(crate::logger::Level::Verbose,format_args!($($arg)*))
         }
     }
+}
+macro_rules! info {
+    ($($arg:tt)*) => { crate::logger::record(crate::logger::Level::Info,format_args!($($arg)*)) }
+}
+macro_rules! warn {
+    ($($arg:tt)*) => { crate::logger::record(crate::logger::Level::Warn,format_args!($($arg)*)) }
+}
+macro_rules! error {
+    ($($arg:tt)*) => { crate::logger::record(crate::logger::Level::Error,format_args!($($arg)*)) }
 }
 
 mod autostart;
 mod config;
 mod detector;
 mod instance;
+mod logger;
+mod logs_ui;
 mod overlay;
 mod render;
 mod settings_ui;
@@ -35,12 +40,13 @@ mod tray;
 const POLL_MS: u32 = 60;
 
 fn main() -> ExitCode {
+    let _session = logger::init();
     let mut args = env::args_os().skip(1);
     let preview = match (args.next().as_deref(), args.next()) {
         (None, None) => false,
         (Some(flag), None) if flag == "--preview" => true,
         _ => {
-            trace!("Usage: langosd.exe [--preview]");
+            info!("Usage: langosd.exe [--preview]");
             return ExitCode::from(2);
         }
     };
@@ -48,7 +54,7 @@ fn main() -> ExitCode {
     match start(preview) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            trace!("[error] {error}");
+            error!("Startup or message loop failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -86,7 +92,17 @@ fn run(preview: bool) -> Result<()> {
         Some(guard)
     };
     let config = config::load();
-    trace!("[config] {config:?}");
+    let startup = autostart::enabled()
+        .map_err(|e| warn!("Autostart status unavailable: {e}"))
+        .ok();
+    info!(
+        "{}",
+        logger::startup(
+            unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() },
+            startup
+        )
+    );
+    info!("{}", logger::summary(&config));
     let mut osd = overlay::Overlay::new()?;
     osd.update_config(config.clone())?;
     let mut settings = if preview {
@@ -96,7 +112,7 @@ fn run(preview: bool) -> Result<()> {
     };
     let mut detector = detector::Detector::default();
     let timer = if preview {
-        trace!("[start] preview");
+        info!("Standalone preview");
         osd.set_preview(true)?;
         None
     } else {
@@ -122,7 +138,7 @@ fn run(preview: bool) -> Result<()> {
             if let Some(change) = detector.poll(osd.pinned())
                 && let Err(error) = osd.show(change.window, &change.code)
             {
-                trace!("[error] show: {error}");
+                error!("Overlay display: {error}");
             }
         } else {
             if let Some(ui) = settings.as_mut() {
@@ -130,7 +146,7 @@ fn run(preview: bool) -> Result<()> {
                     Ok(true) => continue,
                     Ok(false) => (),
                     Err(error) => {
-                        trace!("[error] settings: {error}");
+                        error!("Window or tray: {error}");
                         continue;
                     }
                 }
@@ -138,7 +154,7 @@ fn run(preview: bool) -> Result<()> {
             match osd.handle(&msg) {
                 Ok(true) => (),
                 // Keep monitoring after a transient display/driver change.
-                Err(error) => trace!("[error] overlay: {error}"),
+                Err(error) => error!("Overlay update: {error}"),
                 Ok(false) => unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);

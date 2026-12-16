@@ -99,7 +99,7 @@ fn fit_dpi(dpi: u32, width: i32, height: i32) -> u32 {
     dpi.min(limit.max(1) as u32)
 }
 
-fn control_font(dpi: u32, height: i32, family: PCWSTR) -> Result<HFONT> {
+pub(crate) fn control_font(dpi: u32, height: i32, family: PCWSTR) -> Result<HFONT> {
     // SAFETY: Win32 copies the face name. The caller owns the font.
     unsafe {
         let font = CreateFontW(
@@ -158,6 +158,7 @@ struct Control {
 pub struct Settings {
     // Fields drop in declaration order, so NIM_DELETE sees a valid window.
     tray: Tray,
+    logs: Option<crate::logs_ui::Logs>,
     window: Window,
     controls: Vec<Control>,
     fonts: Vec<String>,
@@ -268,13 +269,14 @@ impl Settings {
             if let Err(error) =
                 unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None) }
             {
-                trace!("[tray] filter {message:#x}: {error}");
+                warn!("[tray] filter {message:#x}: {error}");
             }
         }
         let tray = Tray::new(hwnd)?;
         Ok(Self {
             window,
             tray,
+            logs: None,
             config,
             show_msg,
             controls: Vec::new(),
@@ -674,7 +676,7 @@ impl Settings {
     fn save(&mut self) {
         if self.dirty {
             if let Err(e) = config::save(&self.config) {
-                trace!("[error] save: {e}");
+                error!("Cannot save config.toml: {e}");
                 alert(
                     self.window.hwnd,
                     w!("Could not save config.toml. Check the permissions for the LangOSD folder."),
@@ -788,12 +790,14 @@ impl Settings {
             (START, BN_CLICKED) => {
                 let checked = send(self.control(START), BM_GETCHECK, 0, 0) == 1;
                 let result = autostart::set(checked);
-                trace!("[autostart] enabled={checked} result={result:?}");
-                if result.is_err() {
+                if let Err(e) = result {
+                    error!("Start with Windows enabled={checked} failed: {e}");
                     alert(
                         self.window.hwnd,
                         w!("Could not update the Windows startup entry."),
                     );
+                } else {
+                    info!("Start with Windows enabled={checked}");
                 }
                 self.sync_start();
                 return Ok(());
@@ -812,12 +816,21 @@ impl Settings {
     }
 
     pub fn handle(&mut self, msg: &MSG, osd: &mut Overlay) -> Result<bool> {
+        if let Some(logs) = &mut self.logs
+            && logs.handle(msg)?
+        {
+            return Ok(true);
+        }
         let hwnd = self.window.hwnd;
         if msg.hwnd == hwnd {
             match msg.message {
-                m if m == self.show_msg || m == OPEN => self.open(osd)?,
+                m if m == self.show_msg => {
+                    info!("Single instance: Settings requested");
+                    self.open(osd)?;
+                }
+                OPEN => self.open(osd)?,
                 RESTORE => {
-                    trace!("[tray] TaskbarCreated");
+                    info!("TaskbarCreated: restoring tray icon");
                     self.tray.restore();
                 }
                 WM_TIMER if msg.wParam.0 == LIVE_FRAME && self.frame_pending => {
@@ -827,6 +840,14 @@ impl Settings {
                 WM_TIMER if msg.wParam.0 == tray::RETRY => self.tray.restore(),
                 TRAY_MENU => match self.tray.menu()? {
                     tray::SETTINGS => self.open(osd)?,
+                    tray::LOGS => {
+                        if self.logs.is_none() {
+                            self.logs = Some(crate::logs_ui::Logs::new()?);
+                        }
+                        if let Some(logs) = &mut self.logs {
+                            logs.open()?;
+                        }
+                    }
                     tray::EXIT => {
                         self.save();
                         unsafe {
@@ -949,7 +970,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
             }
             m if TASKBAR.get() == Some(&m) => (RESTORE, 0),
-            m if m >= 0xc000 && m == instance::show_message() => (OPEN, 0),
+            m if m >= 0xc000 && m == instance::show_message() => (OPEN, 0), // synchronous single-instance request
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         };
         let _ = PostMessageW(Some(hwnd), event, WPARAM(wp.0 & 0xffff_ffff), LPARAM(data));

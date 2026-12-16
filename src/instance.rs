@@ -59,11 +59,13 @@ pub fn enter() -> Result<Option<Instance>> {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
                 PostMessageW(Some(hwnd), msg, Default::default(), Default::default())?;
+                info!("Single instance: sent Settings request");
                 return Ok(None);
             }
         }
         thread::sleep(Duration::from_millis(50));
     }
+    warn!("Single instance: timed out waiting for the Settings window");
     Ok(None)
 }
 
