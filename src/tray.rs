@@ -95,6 +95,7 @@ impl Tray {
             *dst = unit;
         }
         let tray = Self(data, std::cell::Cell::new(false));
+        #[cfg(not(test))]
         tray.restore();
         Ok(tray)
     }

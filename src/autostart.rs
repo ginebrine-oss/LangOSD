@@ -1,7 +1,11 @@
 use std::{os::windows::ffi::OsStrExt, path::Path};
 
 use windows::{
-    Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*},
+    Win32::{
+        Foundation::ERROR_FILE_NOT_FOUND,
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        System::Registry::*,
+    },
     core::{PCWSTR, Result, w},
 };
 
@@ -16,25 +20,55 @@ fn command(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+fn matches_path(value: &[u16], path: &Path) -> bool {
+    let value = value.strip_suffix(&[0]).unwrap_or(value);
+    let value = match value {
+        [34, middle @ .., 34] => middle,
+        _ => value,
+    };
+    let actual: Vec<_> = path.as_os_str().encode_wide().collect();
+    !value.is_empty()
+        && !value.contains(&0)
+        && unsafe { CompareStringOrdinal(value, &actual, true) == CSTR_EQUAL }
+}
+
 pub fn enabled() -> Result<bool> {
     let mut bytes = 0;
-    // SAFETY: A size-only query does not read any other startup entries.
-    let status = unsafe {
+    // RegGetValueW supplies a terminator. Never use a partially filled buffer
+    // if the value grows or disappears between the size and data queries.
+    let query = |buf, bytes: &mut u32| unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN,
             VALUE,
             RRF_RT_REG_SZ,
             None,
-            None,
-            Some(&mut bytes),
+            buf,
+            Some(bytes),
         )
     };
+    let status = query(None, &mut bytes);
+    if status == ERROR_FILE_NOT_FOUND || (status.is_ok() && bytes <= 2) {
+        return Ok(false);
+    }
+    status.ok()?;
+    if bytes > 65536 {
+        info!("Autostart command too long for an executable path");
+        return Ok(false);
+    }
+    let mut value = vec![0u16; bytes.div_ceil(2) as usize + 1];
+    bytes = (value.len() * 2) as u32;
+    let status = query(Some(value.as_mut_ptr().cast()), &mut bytes);
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(false);
     }
     status.ok()?;
-    Ok(bytes > 2)
+    let matched = bytes.is_multiple_of(2)
+        && matches_path(&value[..bytes as usize / 2], &std::env::current_exe()?);
+    if !matched {
+        info!("Stale autostart path: Run entry does not match this executable");
+    }
+    Ok(matched)
 }
 
 pub fn set(enabled: bool) -> Result<()> {
@@ -65,6 +99,23 @@ pub fn set(enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_run_path_ignores_case_and_optional_quotes() {
+        let path = Path::new(r"C:\Тест User\Release\LangOSD.exe");
+        assert!(matches_path(&command(path), path));
+        for (s, expected) in [
+            (r"c:\тест user\release\langosd.exe", true),
+            (r#""C:\Тест User\debug\LangOSD.exe""#, false),
+            (r#""C:\Тест User\Release\LangOSD.exe" --preview"#, false),
+            ("", false),
+        ] {
+            assert_eq!(
+                matches_path(&s.encode_utf16().collect::<Vec<_>>(), path),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn run_command_is_quoted_and_terminated() {
         let path = r"C:\Users\Тест User\LangOSD\langosd.exe";

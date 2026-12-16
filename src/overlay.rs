@@ -6,11 +6,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Globalization::lstrcmpiW,
         Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         },
-        System::{LibraryLoader::GetModuleHandleW, Registry::*},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::{Error, PCWSTR, Result, w},
@@ -125,12 +124,37 @@ struct Visible {
     fading: bool,
 }
 
+fn contrast(fg: u32, bg: u32) -> f64 {
+    static LINEAR: [f64; 256] = include!(concat!(env!("OUT_DIR"), "/srgb.rs"));
+    let luminance = |rgb: u32| {
+        let linear = |shift: u32| LINEAR[((rgb >> shift) & 255) as usize];
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    };
+    let (a, b) = (luminance(fg), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[derive(Default)]
+struct ContrastCheck(Option<(u32, u32, bool)>);
+impl ContrastCheck {
+    fn low(&mut self, fg: u32, bg: u32, light: bool) -> Option<f64> {
+        let key = (fg, bg, light);
+        if self.0.replace(key) == Some(key) {
+            return None;
+        }
+        let ratio = contrast(fg, bg);
+        (ratio < 2.0).then_some(ratio)
+    }
+}
+
 pub struct Overlay {
     hwnd: HWND,
     renderer: Renderer,
     config: Config,
     visible: Option<Visible>,
     light: bool,
+    contrast: ContrastCheck,
+    session_notifications: bool,
 }
 
 impl Overlay {
@@ -147,7 +171,10 @@ impl Overlay {
                 lpszClassName: name,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
+            if RegisterClassW(&class) == 0
+                && windows::Win32::Foundation::GetLastError()
+                    != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+            {
                 return Err(Error::from_thread());
             }
             let hwnd = CreateWindowExW(
@@ -168,7 +195,17 @@ impl Overlay {
                 Some(instance),
                 None,
             )?;
+            let session_notifications =
+                match WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("Session notifications unavailable: {e}");
+                        false
+                    }
+                };
             Ok(Self {
+                session_notifications,
+                contrast: ContrastCheck::default(),
                 hwnd,
                 renderer,
                 config: Config::default(),
@@ -184,12 +221,24 @@ impl Overlay {
 
     pub fn update_config(&mut self, config: Config) -> Result<()> {
         self.config = config.validated();
+        self.check_contrast();
         self.refresh()
+    }
+
+    fn check_contrast(&mut self) {
+        let light = light_theme(self.config.theme);
+        let (fg, bg) = self.config.colors(light);
+        if let Some(ratio) = self.contrast.low(fg, bg, light) {
+            warn!(
+                "Low OSD contrast ({ratio:.1}:1): fg=#{fg:06X} on bg=#{bg:06X} (theme={})",
+                if light { "Light" } else { "Dark" }
+            );
+        }
     }
 
     pub fn preview_on(&mut self, target: HWND) -> Result<()> {
         let current = crate::detector::Detector::default().poll(true);
-        self.display(target, current.as_ref().map_or("UK", |s| &s.code), true)
+        self.display(target, current.as_ref().map_or("??", |s| &s.code), true)
     }
 
     pub fn pinned(&self) -> bool {
@@ -202,6 +251,37 @@ impl Overlay {
             self.preview_on(unsafe { GetForegroundWindow() })?;
         } else if self.pinned() {
             self.hide();
+        }
+        Ok(())
+    }
+
+    pub fn dismiss(&mut self) {
+        if self.visible.is_some() && !self.pinned() {
+            self.hide();
+        }
+    }
+
+    pub fn foreground(&mut self, window: HWND) {
+        if self.visible.as_ref().is_some_and(|v| v.target != window) {
+            self.dismiss();
+        }
+    }
+
+    pub fn expire(&mut self) {
+        if self
+            .visible
+            .as_ref()
+            .and_then(|v| v.deadline)
+            .is_some_and(|t| t.elapsed() >= FADE)
+        {
+            self.hide();
+        }
+    }
+
+    pub fn follow_monitor(&mut self, settings: HWND) -> Result<()> {
+        let monitor = |hwnd| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if self.pinned() && monitor(self.hwnd) != monitor(settings) {
+            self.refresh()?;
         }
         Ok(())
     }
@@ -226,9 +306,16 @@ impl Overlay {
                 .layout(text, &c.font_family, c.scale_percent as f32 / 100.0)?;
         let g = placement(target, c, width)?;
         let light = light_theme(c.theme);
+        let (fg, bg) = c.colors(light);
         trace!(
-            "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
-            g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
+            "[draw] {text} light={light} fg=#{fg:06X} bg=#{bg:06X} alpha={}% border={} dpi={} pos={},{} size={}x{}",
+            c.opacity_percent,
+            if c.show_border { "on" } else { "off" },
+            g.dpi,
+            g.pos.x,
+            g.pos.y,
+            g.size.cx,
+            g.size.cy
         );
         // draw builds a fresh software target each time. Retry one lost
         // target immediately so the current notification is not dropped.
@@ -351,6 +438,15 @@ impl Overlay {
         trace!("[hide]");
     }
 
+    pub fn resets_input(&self, msg: &MSG) -> bool {
+        msg.hwnd == self.hwnd
+            && msg.message == REFRESH_MONITOR
+            && matches!(
+                msg.wParam.0 as u32,
+                WM_POWERBROADCAST | WM_WTSSESSION_CHANGE
+            )
+    }
+
     pub fn handle(&mut self, msg: &MSG) -> Result<bool> {
         if msg.hwnd != self.hwnd {
             return Ok(false);
@@ -362,6 +458,7 @@ impl Overlay {
                     self.light = light;
                     info!("Windows theme: {}", if light { "Light" } else { "Dark" });
                 }
+                self.check_contrast();
                 if self.config.theme == Theme::System {
                     self.refresh()?;
                 }
@@ -370,6 +467,7 @@ impl Overlay {
                 self.refresh()?;
                 let reason = match msg.wParam.0 as u32 {
                     WM_POWERBROADCAST => "Resume",
+                    WM_WTSSESSION_CHANGE => "Session unlock",
                     WM_DISPLAYCHANGE => "Display change",
                     _ => "DPI change",
                 };
@@ -393,6 +491,9 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         // SAFETY: DestroyWindow also removes the window timer on the owner thread.
         unsafe {
+            if self.session_notifications {
+                let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            }
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -405,13 +506,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let refresh = match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
-            WM_SETTINGCHANGE
-                if lp.0 != 0
-                    && lstrcmpiW(PCWSTR(lp.0 as *const u16), w!("ImmersiveColorSet")) == 0 =>
-            {
-                REFRESH_THEME
-            }
-            WM_THEMECHANGED => REFRESH_THEME,
+            WM_SETTINGCHANGE | WM_THEMECHANGED => REFRESH_THEME,
+            WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_UNLOCK => REFRESH_MONITOR,
             WM_DPICHANGED | WM_DISPLAYCHANGE => REFRESH_MONITOR,
             WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => REFRESH_MONITOR,
             WM_DESTROY => {
@@ -420,14 +516,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         };
-        let _ = PostMessageW(Some(hwnd), refresh, WPARAM(msg as usize), LPARAM(0));
-        LRESULT(0)
+        crate::events::defer(hwnd, refresh, msg as usize, 0);
+        LRESULT(isize::from(msg == WM_POWERBROADCAST))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_warns_only_on_transitions() {
+        assert!((contrast(0, 0xffffff) - 21.0).abs() < 1e-9);
+        assert_eq!(contrast(0x123456, 0x123456), 1.0);
+        assert!((contrast(0x777777, 0xffffff) - 4.478).abs() < 0.001);
+        let mut check = ContrastCheck::default();
+        let mut c = Config {
+            font_color: Some(0xecf9f9),
+            show_border: false,
+            ..Config::default()
+        };
+        let (fg, bg) = c.colors(true);
+        assert_eq!(bg, 0xf7f7f8);
+        assert!(check.low(fg, bg, true).is_some());
+        c.opacity_percent = 25;
+        assert_eq!(c.colors(true), (fg, bg));
+        assert!(check.low(fg, bg, true).is_none());
+        assert!(check.low(fg, bg, false).is_some());
+        assert!(check.low(fg, 0, false).is_none());
+        assert!(check.low(fg, bg, true).is_some());
+    }
 
     #[test]
     fn safe_margin_even_on_negative_coordinates() {
@@ -484,7 +602,9 @@ mod tests {
         while Instant::now() < end {
             // SAFETY: Only dispatch messages from the current test thread.
             unsafe {
-                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if let Some(event) = crate::events::inbox().next() {
+                    osd.handle(&event)?;
+                } else if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if !osd.handle(&msg)? {
                         DispatchMessageW(&msg);
                     }
@@ -506,6 +626,8 @@ mod tests {
             let mut osd = Overlay::new()?;
             let target = GetForegroundWindow();
             osd.set_preview(true)?;
+            osd.foreground(HWND(42usize as _));
+            assert!(osd.pinned());
             for code in ["EN", "RU", "WW", "UK"] {
                 osd.show(HWND::default(), code)?;
                 let v = osd.visible.as_ref().unwrap();
@@ -553,6 +675,15 @@ mod tests {
             assert!(IsWindowVisible(osd.hwnd).as_bool());
             osd.set_preview(false)?;
             assert!(!IsWindowVisible(osd.hwnd).as_bool());
+            osd.show(target, "EN")?;
+            osd.foreground(target);
+            assert!(osd.visible.is_some());
+            osd.foreground(HWND(42usize as _));
+            assert!(!IsWindowVisible(osd.hwnd).as_bool());
+            osd.show(target, "KOK")?;
+            osd.visible.as_mut().unwrap().deadline = Some(Instant::now() - FADE);
+            osd.expire();
+            assert!(osd.visible.is_none());
             osd.show(target, "EN")?;
             let first = pixels(&osd);
             pump(&mut osd, 380)?;

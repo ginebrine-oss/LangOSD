@@ -149,11 +149,13 @@ impl Config {
         self
     }
 
+    #[cfg(test)]
     fn parse(text: &str) -> Self {
-        let Ok(table) = text.trim_start_matches('\u{feff}').parse::<Table>() else {
-            warn!("Invalid config.toml; using defaults without modifying the file");
-            return Self::default();
-        };
+        Self::try_parse(text).unwrap_or_default()
+    }
+
+    fn try_parse(text: &str) -> Option<Self> {
+        let table = text.trim_start_matches('\u{feff}').parse::<Table>().ok()?;
         let mut c = Self::default();
         let percent = |key: &str, fallback| match table.get(key) {
             Some(Value::Float(n)) if n.is_finite() => n.clamp(0.0, 100.0) as f32,
@@ -223,7 +225,7 @@ impl Config {
         if valid != c || invalid {
             warn!("Invalid config values corrected in memory");
         }
-        valid
+        Some(valid)
     }
 
     fn encode(&self) -> String {
@@ -258,49 +260,135 @@ fn path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(root).join("LangOSD").join("config.toml"))
 }
 
-pub fn load() -> Config {
-    match path().and_then(fs::read_to_string) {
-        Ok(text) => Config::parse(&text),
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadState {
+    Loaded,
+    Missing,
+    Broken,
+}
+
+pub fn load() -> (Config, LoadState) {
+    match path() {
+        Ok(path) => load_from(&path),
         Err(e) => {
-            let defaults = Config::default();
-            if e.kind() == io::ErrorKind::NotFound {
-                if let Err(e) = save(&defaults) {
-                    error!("Cannot create config.toml: {e}");
-                }
-            } else {
-                warn!("Cannot read config.toml: {e}; using defaults");
-            }
-            defaults
+            warn!("Cannot locate config.toml: {e}");
+            (Config::default(), LoadState::Missing)
         }
     }
 }
 
-pub fn save(config: &Config) -> io::Result<()> {
-    save_to(&path()?, config)
+fn load_from(path: &Path) -> (Config, LoadState) {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            if let Some(config) = Config::try_parse(&text) {
+                return (config, LoadState::Loaded);
+            }
+            warn!("Invalid config.toml; using defaults without modifying the file");
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let defaults = Config::default();
+            if let Err(e) = LoadState::Missing.save_to(path, &defaults) {
+                error!("Cannot create config.toml: {e}");
+            }
+            return (defaults, LoadState::Missing);
+        }
+        Err(e) => warn!("Cannot read config.toml: {e}; using defaults"),
+    }
+    (Config::default(), LoadState::Broken)
 }
 
-fn save_to(path: &Path, config: &Config) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing config directory"))?;
-    fs::create_dir_all(parent)?;
-    // Keep the previous file intact if writing the replacement fails.
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = file
-        .write_all(config.encode().as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+impl LoadState {
+    pub fn save(&mut self, config: &Config) -> io::Result<()> {
+        self.save_to(&path()?, config)
     }
-    result
+
+    fn save_to(&mut self, path: &Path, config: &Config) -> io::Result<()> {
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        if *self == Self::Broken {
+            // Preserve invalid UTF-8 verbatim. Failure leaves the original intact.
+            atomic_write(&path.with_extension("toml.broken"), &fs::read(path)?)?;
+            warn!("Original config.toml backed up to config.toml.broken");
+            *self = Self::Loaded;
+        }
+        atomic_write(path, config.encode().as_bytes())?;
+        *self = Self::Loaded;
+        Ok(())
+    }
+}
+
+// Shared by synchronous settings saves and the detached log export worker.
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    for attempt in 0..64 {
+        let tmp = path.with_file_name(format!(".langosd-{}-{attempt}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        let mut file = match fs::File::create_new(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let result = file.write_all(data).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        return result;
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_once_and_retry_temp_collision() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!(
+            "langosd-backup-{}-{}",
+            std::process::id(),
+            unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+        ));
+        fs::create_dir(&dir)?;
+        let file = dir.join("config.toml");
+        let backup = dir.join("config.toml.broken");
+        let stale = dir.join(format!(".langosd-{}-0.tmp", std::process::id()));
+        fs::write(&stale, b"old")?;
+        assert_eq!(load_from(&file).1, LoadState::Missing);
+        assert_eq!(load_from(&file).1, LoadState::Loaded);
+        fs::write(&file, b"bad = [")?;
+        fs::create_dir(&backup)?;
+        let (defaults, mut state) = load_from(&file);
+        assert!(state.save_to(&file, &defaults).is_err());
+        assert_eq!(state, LoadState::Broken);
+        assert_eq!(fs::read(&file)?, b"bad = [");
+        fs::remove_dir(&backup)?;
+        for broken in [b"bad = [".as_slice(), &[0xff, 0xfe]] {
+            fs::write(&file, broken)?;
+            let (mut config, mut state) = load_from(&file);
+            assert_eq!(state, LoadState::Broken);
+            assert_eq!(fs::read(&file)?, broken);
+            state.save_to(&file, &config)?;
+            config.duration_ms = 620;
+            state.save_to(&file, &config)?;
+            assert_eq!(fs::read(&backup)?, broken);
+            assert_eq!(load_from(&file).0, config);
+        }
+        // A locked export destination denies rename. Keep both the old data
+        // and any unrelated stale temp; clean only the temp we created.
+        use std::os::windows::fs::OpenOptionsExt;
+        let log = dir.join("export.log");
+        fs::write(&log, b"original")?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&log)?;
+        assert!(atomic_write(&log, b"replacement").is_err());
+        drop(lock);
+        assert_eq!(fs::read(&log)?, b"original");
+        atomic_write(&log, b"replacement")?;
+        assert_eq!(fs::read(&log)?, b"replacement");
+        assert_eq!(fs::read_dir(&dir)?.count(), 4);
+        assert_eq!(fs::read(stale)?, b"old");
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn individual_resets_preserve_every_other_value() {

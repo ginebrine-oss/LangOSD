@@ -1,2 +1,28 @@
 101 ICON "assets/app.ico"
 1 24 "langosd.manifest"
+
+1 VERSIONINFO
+ FILEVERSION @NUMBERS@
+ PRODUCTVERSION @NUMBERS@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "LangOSD keyboard layout indicator\0"
+            VALUE "FileVersion", "@VERSION@\0"
+            VALUE "OriginalFilename", "langosd.exe\0"
+            VALUE "ProductName", "LangOSD\0"
+            VALUE "ProductVersion", "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -53,6 +53,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
 pub(super) fn choose(owner: HWND, id: i32, initial: u32) -> Result<()> {
     // ChooseColorW runs a nested modal loop. Keep it off the detector's
     // thread so its timer and pinned preview continue to run in other apps.
+    let inbox = crate::events::inbox();
     let owner = owner.0 as usize;
     std::thread::Builder::new()
         .name("color-picker".into())
@@ -75,12 +76,7 @@ pub(super) fn choose(owner: HWND, id: i32, initial: u32) -> Result<()> {
                 } else {
                     -1
                 };
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    COLOR_PICKED,
-                    WPARAM(id as usize),
-                    LPARAM(result),
-                );
+                inbox.complete(hwnd, COLOR_PICKED, id as usize, result);
             }
         })
         .map_err(|_| Error::new(E_FAIL, "Cannot start the color dialog"))?;

@@ -51,8 +51,8 @@ impl History {
             return None;
         }
         let code = language(hkl).unwrap_or_else(|| {
-            trace!("[locale] no two-letter code for {hkl:?}");
-            if preview { "UK" } else { "??" }.into()
+            trace!("[locale] no ISO code for {hkl:?}");
+            "??".into()
         });
         Some(ShowLayout {
             window: target.window,
@@ -100,6 +100,11 @@ enum Kind {
 }
 
 impl Detector {
+    pub fn application(&self) -> Option<HWND> {
+        self.foreground
+            .and_then(|(window, _, kind)| (kind != Kind::Flyout).then_some(window))
+    }
+
     pub fn poll(&mut self, preview: bool) -> Option<ShowLayout> {
         // SAFETY: HWNDs are borrowed snapshots. Invalid handles are skipped.
         let window = unsafe { GetForegroundWindow() };
@@ -303,11 +308,17 @@ fn language(hkl: HKL) -> Option<String> {
             LOCALE_SISO639LANGNAME,
             Some(&mut code),
         );
-        if n != 3 {
-            return None;
-        }
+        iso_code(&code, n)
     }
-    Some(String::from_utf16(&code[..2]).ok()?.to_ascii_uppercase())
+}
+
+fn iso_code(code: &[u16], n: i32) -> Option<String> {
+    if !(3..=4).contains(&n) {
+        return None;
+    }
+    let (nul, letters) = code.get(..n as usize)?.split_last()?;
+    let text = String::from_utf16(letters).ok()?;
+    (*nul == 0 && text.bytes().all(|b| b.is_ascii_alphabetic())).then(|| text.to_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -333,6 +344,17 @@ mod tests {
         assert!(h.changed(target(1), UK));
         assert!(!h.changed(target(1), UK));
         assert!(h.changed(target(1), EN));
+    }
+
+    #[test]
+    fn only_confirmed_app_windows_can_dismiss_an_osd() {
+        let mut d = Detector::default();
+        assert!(d.application().is_none());
+        let window = target(1).window;
+        for kind in [Kind::Flyout, Kind::Frame, Kind::App] {
+            d.foreground = Some((window, 1, kind));
+            assert_eq!(d.application(), (kind != Kind::Flyout).then_some(window));
+        }
     }
 
     #[test]
@@ -421,6 +443,28 @@ mod tests {
         assert!(classify("Shell_SecondaryTrayWnd", 0) == Kind::Flyout);
         assert!(classify("ApplicationFrameWindow", 0) == Kind::Frame);
         assert!(classify("CASCADIA_HOSTING_WINDOW_CLASS", 0) == Kind::App);
+    }
+
+    #[test]
+    fn iso_lengths_and_unknown_preview() {
+        for (raw, expected) in [
+            ("uk\0", Some("UK")),
+            ("kok\0", Some("KOK")),
+            ("x\0", None),
+            ("abcd\0", None),
+            ("a1\0", None),
+            ("abc", None),
+        ] {
+            let units = raw.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(iso_code(&units, units.len() as i32).as_deref(), expected);
+        }
+        assert_eq!(
+            History::default()
+                .observe(target(1), HKL(0xffffusize as _), true)
+                .unwrap()
+                .code,
+            "??"
+        );
     }
 
     #[test]

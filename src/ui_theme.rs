@@ -102,7 +102,10 @@ fn palette(light: bool, raw: Option<u32>) -> Palette {
 }
 
 pub fn apply(hwnd: HWND, combos: &[i32]) {
-    let light = crate::overlay::system_light();
+    apply_mode(hwnd, combos, crate::overlay::system_light());
+}
+
+pub(crate) fn apply_mode(hwnd: HWND, combos: &[i32], light: bool) {
     // Store only a value on each top-level HWND, never a borrowed Rust pointer.
     unsafe {
         let mut raw = 0u32;

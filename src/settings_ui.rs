@@ -58,6 +58,7 @@ const THEME_CHANGED: u32 = WM_APP + 24;
 const RESTORE: u32 = WM_APP + 25;
 const OPEN: u32 = WM_APP + 26;
 const TRAY_MENU: u32 = WM_APP + 27;
+const MOVED: u32 = WM_APP + 29;
 const WIDTH: i32 = 820;
 const LABEL_WIDTH: i32 = 146;
 const RESET_ROW: i32 = 500;
@@ -133,6 +134,13 @@ struct Control {
     bounds: [i32; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Empty,
+    Ready,
+    Open,
+}
+
 pub struct Settings {
     // Fields drop in declaration order, so NIM_DELETE sees a valid window.
     tray: Tray,
@@ -144,7 +152,8 @@ pub struct Settings {
     dirty: bool,
     frame_pending: bool,
     show_msg: u32,
-    open: bool,
+    phase: Phase,
+    load_state: config::LoadState,
     picking: bool,
 }
 
@@ -194,7 +203,7 @@ fn alert(hwnd: HWND, text: PCWSTR) {
 }
 
 impl Settings {
-    pub fn new(config: Config) -> Result<Self> {
+    pub fn new(config: Config, load_state: config::LoadState) -> Result<Self> {
         // SAFETY: Register a top-level (not message-only) window so it can
         // receive Explorer's broadcast even when settings are hidden.
         let show_msg = instance::show_message();
@@ -203,6 +212,11 @@ impl Settings {
         if show_msg == 0 || restore == 0 {
             return Err(Error::from_thread());
         }
+        let class_name = if cfg!(test) {
+            w!("LangOSD.SettingsTest")
+        } else {
+            instance::CLASS
+        };
         let hwnd = unsafe {
             if !InitCommonControlsEx(&INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -219,15 +233,18 @@ impl Settings {
                 hIcon: tray::icon(GetSystemMetrics(SM_CXICON))?,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
 
-                lpszClassName: instance::CLASS,
+                lpszClassName: class_name,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
+            if RegisterClassW(&class) == 0
+                && windows::Win32::Foundation::GetLastError()
+                    != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+            {
                 return Err(Error::from_thread());
             }
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                instance::CLASS,
+                class_name,
                 w!("LangOSD Settings"),
                 style(),
                 CW_USEDEFAULT,
@@ -266,7 +283,8 @@ impl Settings {
             fonts: Vec::new(),
             dirty: false,
             frame_pending: false,
-            open: false,
+            phase: Phase::Empty,
+            load_state,
             picking: false,
         })
     }
@@ -337,7 +355,14 @@ impl Settings {
     }
 
     fn build(&mut self, osd: &Overlay) -> Result<()> {
-        self.fonts = osd.families()?;
+        self.build_with(|ui, tips| {
+            ui.fonts = osd.families()?;
+            ui.create_controls(tips)
+        })
+    }
+
+    fn build_with(&mut self, create: impl FnOnce(&mut Self, HWND) -> Result<()>) -> Result<()> {
+        debug_assert_eq!(self.phase, Phase::Empty);
         // SAFETY: Windows destroys this owned popup with the settings window.
         let tips = unsafe {
             CreateWindowExW(
@@ -355,6 +380,22 @@ impl Settings {
                 None,
             )?
         };
+        if let Err(error) = create(self, tips) {
+            // Remove tooltip subclasses before destroying their target windows.
+            unsafe {
+                let _ = DestroyWindow(tips);
+                for control in self.controls.drain(..).rev() {
+                    let _ = DestroyWindow(control.hwnd);
+                }
+            }
+            self.fonts.clear();
+            return Err(error);
+        }
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    fn create_controls(&mut self, tips: HWND) -> Result<()> {
         for (id, x, label) in [(400, LEFT, "Layout && Timing"), (401, RIGHT, "Appearance")] {
             self.add(
                 id,
@@ -628,13 +669,13 @@ impl Settings {
     }
 
     fn open(&mut self, osd: &mut Overlay) -> Result<()> {
-        let first = self.controls.is_empty();
+        let first = self.phase == Phase::Empty;
         if first {
             self.build(osd)?;
         }
         self.sync_start();
         self.apply_theme();
-        if !self.open {
+        if self.phase != Phase::Open {
             self.sync()?;
             self.sync_resets();
             self.layout(first)?;
@@ -652,13 +693,13 @@ impl Settings {
             )?;
             let _ = SetForegroundWindow(self.window.hwnd);
         }
-        self.open = true;
+        self.phase = Phase::Open;
         osd.preview_on(self.window.hwnd)
     }
 
     fn save(&mut self) {
         if self.dirty {
-            if let Err(e) = config::save(&self.config) {
+            if let Err(e) = self.load_state.save(&self.config) {
                 error!("Cannot save config.toml: {e}");
                 alert(
                     self.window.hwnd,
@@ -671,6 +712,9 @@ impl Settings {
     }
 
     fn close(&mut self, osd: &mut Overlay) -> Result<()> {
+        if self.phase != Phase::Open {
+            return Ok(());
+        }
         let focus = unsafe { GetFocus() };
         if let Some(edit) = self
             .controls
@@ -683,7 +727,7 @@ impl Settings {
         if self.frame_pending {
             self.apply_frame(osd)?;
         }
-        self.open = false;
+        self.phase = Phase::Ready;
         unsafe {
             let _ = ShowWindow(self.window.hwnd, SW_HIDE);
         }
@@ -819,7 +863,7 @@ impl Settings {
                 WM_TIMER if msg.wParam.0 == LIVE_FRAME && self.frame_pending => {
                     self.apply_frame(osd)?
                 }
-                WM_KEYDOWN if msg.wParam.0 == 27 && self.open => self.close(osd)?,
+                WM_KEYDOWN if msg.wParam.0 == 27 && self.phase == Phase::Open => self.close(osd)?,
                 WM_TIMER if msg.wParam.0 == tray::RETRY => self.tray.restore(),
                 TRAY_MENU => match self.tray.menu()? {
                     tray::SETTINGS => self.open(osd)?,
@@ -841,7 +885,7 @@ impl Settings {
                 },
                 COLOR_PICKED if self.picking => {
                     self.picking = false;
-                    if self.open && (0..=0xffffff).contains(&msg.lParam.0) {
+                    if self.phase == Phase::Open && (0..=0xffffff).contains(&msg.lParam.0) {
                         let rgb = Some(msg.lParam.0 as u32);
                         let id = match msg.wParam.0 as i32 {
                             FONT_SWATCH => {
@@ -860,25 +904,28 @@ impl Settings {
                     }
                 }
                 HIDE => self.close(osd)?,
-                COMMAND if self.open => self.command(msg.wParam.0, osd)?,
-                SLIDE if self.open => self.slide(
+                COMMAND if self.phase == Phase::Open => self.command(msg.wParam.0, osd)?,
+                SLIDE if self.phase == Phase::Open => self.slide(
                     msg.lParam.0 as i32,
                     (msg.wParam.0 & 0xffff) as u32 == TB_ENDTRACK,
                     osd,
                 )?,
-                RESIZE if self.open => {
+                RESIZE if self.phase == Phase::Open => {
                     self.layout(false)?;
                     osd.update_config(self.config.clone())?;
                 }
+                MOVED if self.phase == Phase::Open => osd.follow_monitor(hwnd)?,
                 THEME_CHANGED => {
                     self.apply_theme();
-                    self.sync_swatches();
+                    if self.phase == Phase::Open {
+                        self.sync_swatches();
+                    }
                 }
                 _ => return Ok(false),
             }
             return Ok(true);
         }
-        if self.open && (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
+        if self.phase == Phase::Open && (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
             // Handle edit keys before IsDialogMessageW translates Enter
             // into a default button click or Escape into IDCANCEL.
             if msg.message == WM_KEYDOWN && matches!(msg.wParam.0, 13 | 27 | 65) {
@@ -1056,6 +1103,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 );
                 (RESIZE, 0)
             }
+            WM_EXITSIZEMOVE => (MOVED, 0),
             WM_SETTINGCHANGE | WM_THEMECHANGED => (THEME_CHANGED, 0),
             WM_ERASEBKGND => {
                 paint_cards(hwnd, HDC(wp.0 as _));
@@ -1090,7 +1138,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             m if m >= 0xc000 && m == instance::show_message() => (OPEN, 0), // synchronous single-instance request
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         };
-        let _ = PostMessageW(Some(hwnd), event, WPARAM(wp.0 & 0xffff_ffff), LPARAM(data));
+        crate::events::defer(hwnd, event, wp.0 & 0xffff_ffff, data);
         LRESULT(0)
     }
 }
@@ -1098,6 +1146,110 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_theme_nested_picker_and_failed_build_recovery() -> Result<()> {
+        let mut osd = Overlay::new()?;
+        let mut ui = Settings::new(Config::default(), config::LoadState::Loaded)?;
+        let hwnd = ui.window.hwnd;
+        let inbox = crate::events::inbox();
+        for message in [WM_SETTINGCHANGE, WM_THEMECHANGED] {
+            unsafe {
+                SendMessageW(hwnd, message, None, None);
+            }
+        }
+        ui.picking = true;
+        let owner = hwnd.0 as usize;
+        let worker = inbox.clone();
+        std::thread::spawn(move || {
+            worker.complete(HWND(owner as _), COLOR_PICKED, FONT_SWATCH as usize, -1);
+        })
+        .join()
+        .unwrap();
+        // Simulate a foreign pump draining all wake-ups before Settings::handle.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(hwnd), WM_NULL, WM_NULL, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        let mut themes = 0;
+        while let Some(msg) = inbox.next() {
+            if msg.message == THEME_CHANGED {
+                themes += 1;
+            }
+            if !ui.handle(&msg, &mut osd)? {
+                osd.handle(&msg)?;
+            }
+        }
+        assert!(themes >= 2 && !ui.picking);
+        assert_eq!(ui.phase, Phase::Empty);
+        assert!(ui.controls.is_empty());
+        assert_ne!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 0);
+        let mut handles = [HWND::default(); 2];
+        let failure = ui.build_with(|ui, tips| {
+            handles[0] = tips;
+            ui.add_reset(tips, SLIDER, 64)?;
+            handles[1] = ui.control(RESET_ROW);
+            Err(Error::new(
+                E_FAIL,
+                "injected failure after tooltip attachment",
+            ))
+        });
+        assert!(failure.is_err());
+        for h in handles {
+            assert!(!h.is_invalid() && !unsafe { IsWindow(Some(h)) }.as_bool());
+        }
+        assert_eq!(ui.phase, Phase::Empty);
+        assert!(ui.controls.is_empty());
+        ui.build(&osd)?;
+        assert_eq!(ui.phase, Phase::Ready);
+        ui.sync()?;
+        ui.sync_resets();
+        ui.layout(true)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opens Settings, Logs and preview repeatedly on the interactive desktop"]
+    fn gui_resources_smoke() -> Result<()> {
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        let counts = || unsafe {
+            [GR_GDIOBJECTS, GR_USEROBJECTS].map(|kind| GetGuiResources(GetCurrentProcess(), kind))
+        };
+        let mut osd = Overlay::new()?;
+        let mut ui = Settings::new(Config::default(), config::LoadState::Loaded)?;
+        let mut logs = crate::logs_ui::Logs::new()?;
+        let mut baseline = [0; 2];
+        for i in 0..36 {
+            ui.open(&mut osd)?;
+            logs.open()?;
+            let light = i % 2 == 0;
+            ui::apply_mode(ui.window.hwnd, &[THEME, FONT], light);
+            logs.test_theme_and_hide(light)?;
+            osd.update_config(Config {
+                theme: if light { Theme::Light } else { Theme::Dark },
+                ..Config::default()
+            })?;
+            ui.close(&mut osd)?;
+            while let Some(event) = crate::events::inbox().next() {
+                if !logs.handle(&event)? && !ui.handle(&event, &mut osd)? {
+                    osd.handle(&event)?;
+                }
+            }
+            if i == 5 {
+                baseline = counts();
+            }
+        }
+        let end = counts();
+        eprintln!("GDI/USER after warmup {baseline:?}, final {end:?}");
+        for (a, b) in baseline.into_iter().zip(end) {
+            assert!(a > 0 && b > 0 && b <= a + 4);
+        }
+        Ok(())
+    }
+
     #[test]
     fn shell_notify_bypasses_the_queue_but_wndproc_forwards_each_action_once() -> Result<()> {
         use std::{
@@ -1165,10 +1317,11 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut msg = MSG::default();
             loop {
-                // PeekMessage delivers nonqueued notifications first, even
-                // though its filter selects only our two internal messages.
-                if PeekMessageW(&mut msg, Some(hwnd), OPEN, TRAY_MENU, PM_REMOVE).as_bool() {
-                    events.push(msg.message);
+                // PeekMessage delivers nonqueued notifications even if a
+                // nested loop consumes the corresponding wake-up.
+                let _ = PeekMessageW(&mut msg, Some(hwnd), WM_NULL, WM_NULL, PM_REMOVE);
+                if let Some(event) = crate::events::inbox().next() {
+                    events.push(event.message);
                 } else if events.len() >= 2 || Instant::now() >= deadline {
                     break;
                 } else {

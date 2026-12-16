@@ -29,6 +29,7 @@ macro_rules! error {
 mod autostart;
 mod config;
 mod detector;
+mod events;
 mod instance;
 mod logger;
 mod logs_ui;
@@ -92,7 +93,7 @@ fn run(preview: bool) -> Result<()> {
         };
         Some(guard)
     };
-    let config = config::load();
+    let (config, state) = config::load();
     let startup = autostart::enabled()
         .map_err(|e| warn!("Autostart status unavailable: {e}"))
         .ok();
@@ -109,7 +110,7 @@ fn run(preview: bool) -> Result<()> {
     let mut settings = if preview {
         None
     } else {
-        Some(settings_ui::Settings::new(config)?)
+        Some(settings_ui::Settings::new(config, state)?)
     };
     let mut detector = detector::Detector::default();
     let timer = if preview {
@@ -127,16 +128,31 @@ fn run(preview: bool) -> Result<()> {
         Some(id)
     };
 
-    let mut msg = MSG::default();
+    let inbox = events::inbox();
     loop {
-        // SAFETY: This thread owns the queue and msg stays live through dispatch.
-        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
-            -1 => return Err(Error::from_thread()),
-            0 => break,
-            _ => {}
+        osd.expire();
+        let msg = if let Some(event) = inbox.next() {
+            event
+        } else {
+            let mut msg = MSG::default();
+            // SAFETY: This thread owns the queue and msg stays live through dispatch.
+            match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+                -1 => return Err(Error::from_thread()),
+                0 => break,
+                _ => {}
+            }
+            msg
+        };
+        if osd.resets_input(&msg) {
+            detector = detector::Detector::default();
+            osd.dismiss();
         }
         if msg.message == WM_TIMER && msg.hwnd.is_invalid() && Some(msg.wParam.0) == timer {
-            if let Some(change) = detector.poll(osd.pinned())
+            let change = detector.poll(osd.pinned());
+            if let Some(window) = detector.application() {
+                osd.foreground(window);
+            }
+            if let Some(change) = change
                 && let Err(error) = osd.show(change.window, &change.code)
             {
                 error!("Overlay display: {error}");

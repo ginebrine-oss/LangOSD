@@ -97,16 +97,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     r.bottom - r.top,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
-                let _ = PostMessageW(Some(hwnd), STYLE_CHANGED, WPARAM(1), LPARAM(0));
+                crate::events::defer(hwnd, STYLE_CHANGED, 1, 0);
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                let _ = PostMessageW(Some(hwnd), STYLE_CHANGED, WPARAM(0), LPARAM(0));
+                crate::events::defer(hwnd, STYLE_CHANGED, 0, 0);
             }
             WM_CLOSE => {
-                let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(0), LPARAM(0));
+                crate::events::defer(hwnd, ACTION, 0, 0);
             }
             WM_COMMAND if wp.0 >> 16 == BN_CLICKED as usize => {
-                let _ = PostMessageW(Some(hwnd), ACTION, wp, LPARAM(0));
+                crate::events::defer(hwnd, ACTION, wp.0, 0);
             }
             WM_ERASEBKGND => {
                 let mut r = RECT::default();
@@ -364,6 +364,14 @@ impl Logs {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn test_theme_and_hide(&mut self, light: bool) -> Result<()> {
+        ui::apply_mode(self.hwnd, &[], light);
+        self.scale()?;
+        self.hide();
+        Ok(())
+    }
+
     fn hide(&self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TICK);
@@ -567,6 +575,7 @@ impl Logs {
 // A common dialog has a modal message pump. Keep it off the detector
 // thread and pass an immutable snapshot taken at the time of the click.
 fn export(owner: HWND, text: String) -> Result<()> {
+    let inbox = crate::events::inbox();
     let owner = owner.0 as usize;
     std::thread::Builder::new()
         .name("log-export".into())
@@ -596,7 +605,10 @@ fn export(owner: HWND, text: String) -> Result<()> {
             // local UTF-16 buffer only until the call returns.
             let status = if unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
                 let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-                match std::fs::write(OsString::from_wide(&path[..end]), text) {
+                match crate::config::atomic_write(
+                    std::path::Path::new(&OsString::from_wide(&path[..end])),
+                    text.as_bytes(),
+                ) {
                     Ok(()) => 1,
                     Err(e) => {
                         error!("Log export failed: {:?}", e.kind());
@@ -612,9 +624,7 @@ fn export(owner: HWND, text: String) -> Result<()> {
                     2
                 }
             };
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), EXPORTED, WPARAM(status), LPARAM(0));
-            }
+            inbox.complete(hwnd, EXPORTED, status, 0);
         })
         .map_err(|_| Error::new(windows::Win32::Foundation::E_FAIL, "Cannot start export"))?;
     Ok(())
@@ -623,6 +633,29 @@ fn export(owner: HWND, text: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_completion_survives_nested_dispatch() -> Result<()> {
+        let mut logs = Logs::new()?;
+        logs.exporting = true;
+        let inbox = crate::events::inbox();
+        let worker = inbox.clone();
+        let owner = logs.hwnd.0 as usize;
+        std::thread::spawn(move || worker.complete(HWND(owner as _), EXPORTED, 1, 0))
+            .join()
+            .unwrap();
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(logs.hwnd), WM_NULL, WM_NULL, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        while let Some(event) = inbox.next() {
+            logs.handle(&event)?;
+        }
+        assert!(!logs.exporting && logs.feedback.is_some());
+        Ok(())
+    }
+
     #[test]
     fn rows_fit_minimum_and_default_sizes() {
         for dpi in [96, 120, 144, 192] {
