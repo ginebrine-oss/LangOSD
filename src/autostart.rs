@@ -10,6 +10,8 @@ use windows::{
 };
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const APPROVED: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE: PCWSTR = w!("LangOSD");
 
 fn command(path: &Path) -> Vec<u16> {
@@ -30,6 +32,41 @@ fn matches_path(value: &[u16], path: &Path) -> bool {
     !value.is_empty()
         && !value.contains(&0)
         && unsafe { CompareStringOrdinal(value, &actual, true) == CSTR_EQUAL }
+}
+
+fn startup_approved(data: Option<&[u8]>) -> bool {
+    data.and_then(|bytes| bytes.first()) != Some(&0x03)
+}
+
+fn read_approval() -> Result<Option<Vec<u8>>> {
+    // Read the entire REG_BINARY value without assuming a fixed record size.
+    let query = |buf, bytes: &mut u32| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED,
+            VALUE,
+            RRF_RT_REG_BINARY,
+            None,
+            buf,
+            Some(bytes),
+        )
+    };
+    let mut bytes = 0;
+    let status = query(None, &mut bytes);
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status.ok()?;
+    let mut data = vec![0u8; bytes as usize];
+    if bytes != 0 {
+        let status = query(Some(data.as_mut_ptr().cast()), &mut bytes);
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        status.ok()?;
+        data.truncate(bytes as usize);
+    }
+    Ok(Some(data))
 }
 
 pub fn enabled() -> Result<bool> {
@@ -67,38 +104,64 @@ pub fn enabled() -> Result<bool> {
         && matches_path(&value[..bytes as usize / 2], &std::env::current_exe()?);
     if !matched {
         info!("Stale autostart path: Run entry does not match this executable");
+        return Ok(false);
     }
-    Ok(matched)
+    let approved = startup_approved(read_approval()?.as_deref());
+    if !approved {
+        info!("Autostart disabled in Task Manager (StartupApproved)");
+    }
+    Ok(approved)
+}
+
+fn delete_value(key: PCWSTR) -> Result<()> {
+    // Delete only the LangOSD value, never the key or other startup entries.
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, VALUE) };
+    if status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        status.ok()
+    }
 }
 
 pub fn set(enabled: bool) -> Result<()> {
-    if !enabled {
-        // SAFETY: Delete only our named value, never the Run key itself.
-        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, VALUE) };
-        return if status == ERROR_FILE_NOT_FOUND {
-            Ok(())
-        } else {
-            status.ok()
-        };
+    if enabled {
+        let value = command(&std::env::current_exe()?);
+        // SAFETY: The byte count includes both quotes and the trailing UTF-16 NUL.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                VALUE,
+                REG_SZ.0,
+                Some(value.as_ptr().cast()),
+                (value.len() * 2) as u32,
+            )
+            .ok()?;
+        }
+    } else {
+        delete_value(RUN)?;
     }
-    let value = command(&std::env::current_exe()?);
-    // SAFETY: The byte count includes both quotes and the trailing UTF-16 NUL.
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            RUN,
-            VALUE,
-            REG_SZ.0,
-            Some(value.as_ptr().cast()),
-            (value.len() * 2) as u32,
-        )
-        .ok()
-    }
+    delete_value(APPROVED)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_manager_disables_only_on_leading_03() {
+        assert!(!startup_approved(Some(&[0x03])));
+        assert!(!startup_approved(Some(&[0x03, 0x02, 0, 0])));
+        assert!(startup_approved(Some(&[0x02, 0x03])));
+        assert!(startup_approved(Some(&[0x06])));
+        assert!(startup_approved(Some(&[0x00])));
+    }
+
+    #[test]
+    fn missing_or_empty_approval_allows_startup() {
+        assert!(startup_approved(None));
+        assert!(startup_approved(Some(&[])));
+    }
+
     #[test]
     fn exact_run_path_ignores_case_and_optional_quotes() {
         let path = Path::new(r"C:\Тест User\Release\LangOSD.exe");
