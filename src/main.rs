@@ -36,6 +36,7 @@ mod overlay;
 mod render;
 mod settings_ui;
 mod tray;
+mod ui_theme;
 
 const POLL_MS: u32 = 60;
 

@@ -1,6 +1,7 @@
 //! Native controls forward value-only notifications to our UI-thread loop.
 //! There are no borrowed Rust objects in GWLP_USERDATA or nested callbacks.
 mod colors;
+use crate::ui_theme::{self as ui, control_font, px, ui_font};
 mod inputs;
 
 use std::{mem::size_of, sync::OnceLock};
@@ -15,7 +16,7 @@ use crate::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::*,
@@ -53,11 +54,11 @@ const COMMAND: u32 = WM_APP + 20;
 const SLIDE: u32 = WM_APP + 21;
 const HIDE: u32 = WM_APP + 22;
 const RESIZE: u32 = WM_APP + 23;
-const TITLE: u32 = WM_APP + 24;
+const THEME_CHANGED: u32 = WM_APP + 24;
 const RESTORE: u32 = WM_APP + 25;
 const OPEN: u32 = WM_APP + 26;
 const TRAY_MENU: u32 = WM_APP + 27;
-const WIDTH: i32 = 488;
+const WIDTH: i32 = 820;
 const LABEL_WIDTH: i32 = 146;
 const RESET_ROW: i32 = 500;
 const ROWS: [(i32, Field); 11] = [
@@ -75,54 +76,31 @@ const ROWS: [(i32, Field); 11] = [
 ];
 const RESET_IDS: std::ops::Range<i32> = RESET_ROW..RESET_ROW + ROWS.len() as i32;
 const RESET_GLYPH: PCWSTR = w!("\u{e777}"); // Reset in Segoe MDL2 Assets
-const HEIGHT: i32 = 432;
-const ROW_STEP: i32 = 32;
-fn row_y(i: i32) -> i32 {
-    14 + ROW_STEP * i
+const HEIGHT: i32 = 450;
+const CARD: i32 = 386;
+const LEFT: i32 = 16;
+const RIGHT: i32 = LEFT + CARD + 16;
+const BOTTOM: i32 = 386;
+fn row_position(i: i32) -> (i32, i32) {
+    match i {
+        0..=3 => (LEFT, 64 + i * 63),
+        5 => (LEFT, 64 + 4 * 63),
+        4 => (RIGHT, 64),
+        _ => (RIGHT, 138 + (i - 6) * 48),
+    }
 }
-const ETCHED_LINE: u32 = 0x10;
 const LIVE_FRAME: usize = 11;
 const TRACK_POS: u32 = WM_USER; // TBM_GETPOS
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 
 fn style() -> WINDOW_STYLE {
-    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+    WS_CLIPCHILDREN | WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
 }
-fn px(dip: i32, dpi: u32) -> i32 {
-    (dip * dpi as i32 + 48) / 96
-}
-
 // Keep the OS title bar at monitor DPI. Only compact the client area if
 // the scaled form would otherwise exceed this monitor's work area.
 fn fit_dpi(dpi: u32, width: i32, height: i32) -> u32 {
     let limit = (width * 96 / WIDTH).min(height * 96 / HEIGHT);
     dpi.min(limit.max(1) as u32)
-}
-
-pub(crate) fn control_font(dpi: u32, height: i32, family: PCWSTR) -> Result<HFONT> {
-    // SAFETY: Win32 copies the face name. The caller owns the font.
-    unsafe {
-        let font = CreateFontW(
-            -px(height, dpi),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            family,
-        );
-        if font.is_invalid() {
-            return Err(Error::new(E_FAIL, "Cannot create settings font"));
-        }
-        Ok(font)
-    }
 }
 
 fn reset_button_font(dpi: u32, fallback: HFONT) -> HFONT {
@@ -174,11 +152,15 @@ struct Window {
     hwnd: HWND,
     font: HFONT,
     reset_font: HFONT,
+    header: HFONT,
 }
 impl Window {
     fn release_fonts(&mut self) {
         // SAFETY: The controls were destroyed or switched to new fonts.
         unsafe {
+            if !self.header.is_invalid() {
+                let _ = DeleteObject(self.header.into());
+            }
             if !self.reset_font.is_invalid() && self.reset_font != self.font {
                 let _ = DeleteObject(self.reset_font.into());
             }
@@ -236,7 +218,7 @@ impl Settings {
                 hInstance: module,
                 hIcon: tray::icon(GetSystemMetrics(SM_CXICON))?,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+
                 lpszClassName: instance::CLASS,
                 ..Default::default()
             };
@@ -262,6 +244,7 @@ impl Settings {
             hwnd,
             font: HFONT::default(),
             reset_font: HFONT::default(),
+            header: HFONT::default(),
         };
         // SAFETY: Scope the UIPI exceptions to this owner and three pointer-free
         // notifications. Never allow generic commands or internal menu actions.
@@ -335,7 +318,7 @@ impl Settings {
             w!("BUTTON"),
             "",
             WS_TABSTOP,
-            [442, y, 26, 25],
+            [row_position(row as i32).0 + CARD - 46, y, 28, 27],
         )?;
         // TTF_SUBCLASS relays mouse events without a Rust callback. The
         // tooltip borrows this static string for the lifetime of the owner.
@@ -372,48 +355,60 @@ impl Settings {
                 None,
             )?
         };
+        for (id, x, label) in [(400, LEFT, "Layout && Timing"), (401, RIGHT, "Appearance")] {
+            self.add(
+                id,
+                w!("STATIC"),
+                label,
+                WINDOW_STYLE(0),
+                [x + 20, 31, CARD - 40, 28],
+            )?;
+        }
         for (i, (label, lo, hi)) in SLIDERS.iter().enumerate() {
             let i = i as i32;
-            let y = row_y(i);
+            let (x, y) = row_position(i);
             self.add(
                 200 + i,
                 w!("STATIC"),
                 label,
                 WINDOW_STYLE(0),
-                [20, y + 4, LABEL_WIDTH, 23],
+                [x + 20, y + 3, LABEL_WIDTH + 30, 23],
             )?;
             let slider = self.add(
                 SLIDER + i,
                 TRACKBAR_CLASSW,
                 "",
                 WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
-                [170, y, 171, 27],
+                [x + 14, y + 27, CARD - 28, 30],
             )?;
             send(slider, TBM_SETRANGE, 1, (*lo | (*hi << 16)) as isize);
             send(slider, TBM_SETPAGESIZE, 0, if i == 5 { 100 } else { 5 });
             if i == 5 {
                 send(slider, TBM_SETLINESIZE, 0, 50);
             }
-            self.add_edit(NUMBER + i, [349, y + 1, 51, 23])?;
+            self.add_edit(NUMBER + i, [x + CARD - 138, y + 1, 54, 24])?;
             self.add(
                 320 + i,
                 w!("STATIC"),
                 if i == 5 { "ms" } else { "%" },
                 WINDOW_STYLE(0),
-                [406, y + 3, 26, 23],
+                [x + CARD - 78, y + 3, 26, 23],
             )?;
             self.add_reset(tips, SLIDER + i, y)?;
         }
         let combo = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
-        for (id, label, y) in [(THEME, "Theme", row_y(6)), (FONT, "Font", row_y(7))] {
+        for (id, label, y) in [
+            (THEME, "Theme", row_position(6).1),
+            (FONT, "Font", row_position(7).1),
+        ] {
             self.add(
                 id + 100,
                 w!("STATIC"),
                 label,
                 WINDOW_STYLE(0),
-                [20, y + 4, LABEL_WIDTH, 23],
+                [RIGHT + 20, y + 3, 90, 23],
             )?;
-            self.add(id, w!("COMBOBOX"), "", combo, [170, y, 260, 260])?;
+            self.add(id, w!("COMBOBOX"), "", combo, [RIGHT + 116, y, 216, 260])?;
             self.add_reset(tips, id, y)?;
         }
         for name in ["System", "Dark", "Light"] {
@@ -427,22 +422,22 @@ impl Settings {
             (8, "Font Color", FONT_HEX, FONT_SWATCH),
             (9, "Background Color", BG_HEX, BG_SWATCH),
         ] {
-            let y = row_y(row);
+            let y = row_position(row).1;
             self.add(
                 200 + row,
                 w!("STATIC"),
                 label,
                 WINDOW_STYLE(0),
-                [20, y + 3, LABEL_WIDTH, 23],
+                [RIGHT + 20, y + 3, LABEL_WIDTH, 23],
             )?;
             self.add(
                 button,
                 w!("BUTTON"),
                 label,
                 WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                [170, y, 25, 25],
+                [RIGHT + 183, y, 27, 27],
             )?;
-            self.add_edit(edit, [205, y + 1, 134, 23])?;
+            self.add_edit(edit, [RIGHT + 221, y + 1, 111, 24])?;
             self.add_reset(tips, edit, y)?;
         }
         self.add(
@@ -450,29 +445,22 @@ impl Settings {
             w!("BUTTON"),
             "Show Border",
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            [170, row_y(10), 200, 25],
+            [RIGHT + 20, row_position(10).1, 200, 27],
         )?;
-        self.add_reset(tips, BORDER, row_y(10))?;
-        self.add(
-            400,
-            w!("STATIC"),
-            "",
-            WINDOW_STYLE(ETCHED_LINE),
-            [0, 372, WIDTH, 2],
-        )?;
+        self.add_reset(tips, BORDER, row_position(10).1)?;
         self.add(
             START,
             w!("BUTTON"),
             "Start with Windows",
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            [20, 390, 214, 26],
+            [20, 405, 214, 26],
         )?;
         self.add(
             RESET,
             w!("BUTTON"),
             "Reset to Defaults",
             WS_TABSTOP,
-            [WIDTH - 170, 387, 150, 32],
+            [WIDTH - 174, 402, 158, 32],
         )?;
         Ok(())
     }
@@ -535,10 +523,13 @@ impl Settings {
             let icon = tray::icon(GetSystemMetricsForDpi(SM_CXSMICON, dpi))?;
             send(hwnd, WM_SETICON, 0, icon.0 as isize);
 
-            let font = control_font(client_dpi, 14, w!("Segoe UI"))?;
+            let font = ui_font(client_dpi, false)?;
+            let header = ui_font(client_dpi, true).unwrap_or_default();
             let reset_font = reset_button_font(client_dpi, font);
             for c in &self.controls {
-                let face = if RESET_IDS.contains(&c.id) {
+                let face = if matches!(c.id, 400 | 401) && !header.is_invalid() {
+                    header
+                } else if RESET_IDS.contains(&c.id) {
                     let glyph = if reset_font == font {
                         w!("↺")
                     } else {
@@ -552,6 +543,7 @@ impl Settings {
                 send(c.hwnd, WM_SETFONT, face.0 as usize, 0);
             }
             self.window.release_fonts();
+            self.window.header = header;
             self.window.font = font;
             self.window.reset_font = reset_font;
             for c in &self.controls {
@@ -564,17 +556,8 @@ impl Settings {
         Ok(())
     }
 
-    fn title(&self) {
-        let dark = i32::from(!overlay::system_light());
-        // SAFETY: DWM reads one BOOL synchronously. Older systems may ignore it.
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                self.window.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of::<i32>() as u32,
-            );
-        }
+    fn apply_theme(&self) {
+        ui::apply(self.window.hwnd, &[THEME, FONT]);
     }
 
     fn sync_swatches(&self) {
@@ -650,7 +633,7 @@ impl Settings {
             self.build(osd)?;
         }
         self.sync_start();
-        self.title();
+        self.apply_theme();
         if !self.open {
             self.sync()?;
             self.sync_resets();
@@ -887,8 +870,8 @@ impl Settings {
                     self.layout(false)?;
                     osd.update_config(self.config.clone())?;
                 }
-                TITLE if self.open => {
-                    self.title();
+                THEME_CHANGED => {
+                    self.apply_theme();
                     self.sync_swatches();
                 }
                 _ => return Ok(false),
@@ -909,6 +892,112 @@ impl Settings {
             return Ok(unsafe { IsDialogMessageW(hwnd, msg) }.as_bool());
         }
         Ok(false)
+    }
+}
+
+fn client_unit(hwnd: HWND) -> impl Fn(i32) -> i32 {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    let dpi = ((r.right * 96 + WIDTH / 2) / WIDTH).max(1) as u32;
+    move |v| px(v, dpi)
+}
+fn paint_cards(hwnd: HWND, dc: HDC) {
+    let p = ui::current(hwnd);
+    let u = client_unit(hwnd);
+    unsafe {
+        let saved = SaveDC(dc);
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        FillRect(dc, &r, ui::brush(dc, p.bg));
+        for x in [LEFT, RIGHT] {
+            ui::round(
+                dc,
+                RECT {
+                    left: u(x),
+                    top: u(16),
+                    right: u(x + CARD),
+                    bottom: u(BOTTOM),
+                },
+                u(18),
+                p.card,
+                p.edge,
+            );
+        }
+        let _ = RestoreDC(dc, saved);
+    }
+}
+fn custom(hwnd: HWND, n: &NMCUSTOMDRAW) -> bool {
+    let id = n.hdr.idFrom as i32;
+    let u = client_unit(hwnd);
+    let p = ui::current(hwnd);
+    if RESET_IDS.contains(&id) || matches!(id, RESET | START | BORDER) {
+        p.button(
+            n,
+            if matches!(id, START | RESET) {
+                p.bg
+            } else {
+                p.card
+            },
+            RESET_IDS.contains(&id),
+            matches!(id, START | BORDER),
+            u,
+        );
+    } else if (SLIDER..SLIDER + 6).contains(&id) {
+        // Keep native range, hit testing and keyboard behavior. The actual thumb
+        // rectangle already includes Windows' endpoint margins and rounding.
+        unsafe {
+            let bar = n.hdr.hwndFrom;
+            let dc = n.hdc;
+            let saved = SaveDC(dc);
+            let mut r = RECT::default();
+            let _ = GetClientRect(bar, &mut r);
+            FillRect(dc, &r, ui::brush(dc, p.card));
+            let mut thumb = RECT::default();
+            send(bar, TBM_GETTHUMBRECT, 0, (&raw mut thumb) as isize);
+            let x = (thumb.left + thumb.right) / 2;
+            let y = r.bottom / 2;
+            let radius = u(10).min((thumb.right - thumb.left) / 2 + 1);
+            let track = RECT {
+                left: radius,
+                top: y - u(2),
+                right: r.right - radius,
+                bottom: y + u(2),
+            };
+            let gray = if p.light { 0xb0b0b0 } else { 0x525252 };
+            let rail = windows::Win32::Foundation::COLORREF(gray);
+            ui::round(dc, track, u(4), rail, rail);
+            if x > radius {
+                ui::round(dc, RECT { right: x, ..track }, u(4), p.accent, p.accent);
+            }
+            let circle = |a| RECT {
+                left: x - a,
+                top: y - a,
+                right: x + a,
+                bottom: y + a,
+            };
+            let hot = windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == bar
+                || thumb_hot(bar, &thumb);
+            ui::round(dc, circle(radius), 2 * radius, p.bg, p.muted);
+            let dot = (radius - u(if hot { 1 } else { 2 })).max(2);
+            ui::round(dc, circle(dot), 2 * dot, p.accent, p.accent);
+            if GetFocus() == bar {
+                let _ = DrawFocusRect(dc, &ui::inset(r, 1));
+            }
+            let _ = RestoreDC(dc, saved);
+        }
+    } else {
+        return false;
+    }
+    true
+}
+fn thumb_hot(bar: HWND, thumb: &RECT) -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).is_ok()
+            && ScreenToClient(bar, &mut pt).as_bool()
+            && PtInRect(thumb, pt).as_bool()
     }
 }
 
@@ -949,7 +1038,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
             WM_COMMAND => (COMMAND, 0),
-            WM_HSCROLL if lp.0 != 0 => (SLIDE, GetDlgCtrlID(HWND(lp.0 as _)) as isize),
+            WM_HSCROLL if lp.0 != 0 => {
+                let bar = HWND(lp.0 as _);
+                let _ = InvalidateRect(Some(bar), None, false);
+                (SLIDE, GetDlgCtrlID(bar) as isize)
+            }
             WM_DPICHANGED if lp.0 != 0 => {
                 let r = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -963,11 +1056,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 );
                 (RESIZE, 0)
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => (TITLE, 0),
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let dc = HDC(wp.0 as _);
-                SetBkMode(dc, TRANSPARENT);
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            WM_SETTINGCHANGE | WM_THEMECHANGED => (THEME_CHANGED, 0),
+            WM_ERASEBKGND => {
+                paint_cards(hwnd, HDC(wp.0 as _));
+                return LRESULT(1);
+            }
+            WM_NOTIFY if lp.0 != 0 && (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                let n = &*(lp.0 as *const NMCUSTOMDRAW);
+                if n.dwDrawStage == CDDS_PREPAINT && custom(hwnd, n) {
+                    return LRESULT(CDRF_SKIPDEFAULT as isize);
+                }
+                return LRESULT(0);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let id = GetDlgCtrlID(HWND(lp.0 as _));
+                let p = ui::current(hwnd);
+                let bg = if matches!(id, START | RESET) || msg == WM_CTLCOLOREDIT {
+                    p.bg
+                } else {
+                    p.card
+                };
+                return ui::colors(
+                    HDC(wp.0 as _),
+                    if (320..326).contains(&id) {
+                        p.muted
+                    } else {
+                        p.text
+                    },
+                    bg,
+                );
             }
             m if TASKBAR.get() == Some(&m) => (RESTORE, 0),
             m if m >= 0xc000 && m == instance::show_message() => (OPEN, 0), // synchronous single-instance request
@@ -1018,6 +1135,7 @@ mod tests {
                 hwnd,
                 font: HFONT::default(),
                 reset_font: HFONT::default(),
+                header: HFONT::default(),
             };
             let handle = hwnd.0 as usize;
             // SendNotifyMessageW from a different thread reproduces the
@@ -1101,6 +1219,28 @@ mod tests {
     }
 
     #[test]
+    fn card_geometry() {
+        for dpi in [96, 120, 144, 192] {
+            let p = |v| px(v, dpi);
+            assert!(p(LEFT + CARD) < p(RIGHT) && p(RIGHT + CARD) < p(WIDTH) && p(BOTTOM) < p(402));
+            for i in 0..11 {
+                let (x, y) = row_position(i);
+                let end = p(y) + p(if i < 6 { 57 } else { 27 });
+                assert!(p(y) > p(59) && end < p(BOTTOM));
+                for j in 0..11 {
+                    let (other, next) = row_position(j);
+                    if x == other && next > y {
+                        assert!(end < p(next));
+                    }
+                }
+                assert!(
+                    p(x + CARD - 138) + p(54) < p(x + CARD - 78)
+                        && p(x + CARD - 78) + p(26) < p(x + CARD - 46)
+                );
+            }
+        }
+    }
+    #[test]
     fn controls_fit_at_supported_scales() {
         for dpi in [96, 120, 144, 192] {
             // SAFETY: Restore the original selection before releasing the
@@ -1108,7 +1248,7 @@ mod tests {
             unsafe {
                 let dc = CreateCompatibleDC(None);
                 assert!(!dc.is_invalid());
-                let font = control_font(dpi, 14, w!("Segoe UI")).unwrap();
+                let font = ui_font(dpi, false).unwrap();
                 let old = SelectObject(dc, font.into());
                 let labels = SLIDERS.iter().map(|&(label, _, _)| (label, LABEL_WIDTH));
                 for (text, width) in labels.chain([
@@ -1140,14 +1280,6 @@ mod tests {
                 SelectObject(dc, old);
                 let _ = DeleteObject(font.into());
                 let _ = DeleteDC(dc);
-            }
-            assert!(px(349, dpi) + px(51, dpi) < px(406, dpi));
-            assert!(px(406, dpi) + px(26, dpi) < px(442, dpi));
-            assert!(px(442, dpi) + px(26, dpi) < px(WIDTH, dpi));
-            assert!(px(row_y(10), dpi) + px(25, dpi) < px(372, dpi));
-            assert!(px(387, dpi) + px(32, dpi) < px(HEIGHT, dpi));
-            for i in 0..10 {
-                assert!(px(row_y(i), dpi) + px(27, dpi) < px(row_y(i + 1), dpi));
             }
         }
     }

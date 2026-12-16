@@ -1,6 +1,9 @@
 //! Modeless viewer. Only the owning UI thread touches these controls.
 //! The logger has no HWND and never calls back into Win32 while locked.
-use crate::{logger, overlay, settings_ui::control_font, tray};
+use crate::{
+    logger, tray,
+    ui_theme::{self as ui, control_font, px, ui_font},
+};
 use std::{
     ffi::OsString,
     mem::size_of,
@@ -10,7 +13,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW},
         UI::{
             Controls::{Dialogs::*, *},
@@ -35,9 +38,6 @@ const TICK: usize = 1;
 const LIMIT: usize = logger::CAPACITY * logger::LINE_LIMIT;
 const CLASS: PCWSTR = w!("LangOSD.Logs");
 
-fn px(n: i32, dpi: u32) -> i32 {
-    (n * dpi as i32 + 48) / 96
-}
 fn send(hwnd: HWND, m: u32, w: usize, l: isize) -> isize {
     // All pointer arguments are borrowed for this synchronous send only.
     unsafe { SendMessageW(hwnd, m, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -108,9 +108,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND if wp.0 >> 16 == BN_CLICKED as usize => {
                 let _ = PostMessageW(Some(hwnd), ACTION, wp, LPARAM(0));
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                SetBkMode(HDC(wp.0 as _), TRANSPARENT);
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            WM_ERASEBKGND => {
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                let dc = HDC(wp.0 as _);
+                FillRect(dc, &r, ui::brush(dc, ui::current(hwnd).bg));
+                return LRESULT(1);
+            }
+            WM_NOTIFY if lp.0 != 0 && (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                let n = &*(lp.0 as *const NMCUSTOMDRAW);
+                let id = n.hdr.idFrom as i32;
+                if n.dwDrawStage == CDDS_PREPAINT && matches!(id, VERBOSE | COPY | SAVE | CLEAR) {
+                    let p = ui::current(hwnd);
+                    p.button(n, p.bg, false, id == VERBOSE, |v| {
+                        px(v, GetDpiForWindow(hwnd))
+                    });
+                    return LRESULT(CDRF_SKIPDEFAULT as isize);
+                }
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+                let p = ui::current(hwnd);
+                let id = GetDlgCtrlID(HWND(lp.0 as _));
+                return ui::colors(
+                    HDC(wp.0 as _),
+                    if id == STATUS { p.muted } else { p.text },
+                    if id == EDIT { p.card } else { p.bg },
+                );
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -174,7 +197,7 @@ impl Logs {
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 hIcon: tray::icon(GetSystemMetrics(SM_CXICON))?,
-                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0
@@ -210,11 +233,7 @@ impl Logs {
             };
             let add = |id: i32, kind: PCWSTR, title: PCWSTR, style: WINDOW_STYLE| {
                 CreateWindowExW(
-                    if id == EDIT {
-                        WS_EX_CLIENTEDGE
-                    } else {
-                        WINDOW_EX_STYLE(0)
-                    },
+                    WINDOW_EX_STYLE(0),
                     kind,
                     title,
                     style | WS_CHILD | WS_VISIBLE,
@@ -296,7 +315,7 @@ impl Logs {
                 let font = if i == 0 {
                     mono_font(dpi)?
                 } else {
-                    control_font(dpi, 14, w!("Segoe UI"))?
+                    ui_font(dpi, false)?
                 };
                 for id in EDIT..=CLEAR {
                     if (i == 0) == (id == EDIT)
@@ -315,20 +334,11 @@ impl Logs {
         Ok(())
     }
 
-    fn title(&self) {
-        let dark = i32::from(!overlay::system_light());
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of::<i32>() as u32,
-            );
-        }
+    fn apply_theme(&self) {
+        ui::apply(self.hwnd, &[]);
     }
-
     pub fn open(&mut self) -> Result<()> {
-        self.title();
+        self.apply_theme();
         self.refresh()?;
         unsafe {
             if SetTimer(Some(self.hwnd), TICK, 125, None) == 0 {
@@ -501,7 +511,7 @@ impl Logs {
                 ACTION => self.action(msg.wParam.0 as i32)?,
                 WM_KEYDOWN if msg.wParam.0 == 27 => self.hide(),
                 STYLE_CHANGED => {
-                    self.title();
+                    self.apply_theme();
                     if msg.wParam.0 == 1 {
                         self.scale()?;
                     }

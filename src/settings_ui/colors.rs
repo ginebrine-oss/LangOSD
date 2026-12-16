@@ -22,16 +22,22 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
     // Restore the DC brush color and never delete system or stock brushes.
     unsafe {
         let color = COLORREF(GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) as u32);
-        let old = SetDCBrushColor(item.hDC, color);
-        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-        FillRect(item.hDC, &item.rcItem, brush);
-        SetDCBrushColor(item.hDC, old);
-        let outline = if item.itemState.0 & ODS_SELECTED.0 != 0 {
-            COLOR_HIGHLIGHT
+        let saved = SaveDC(item.hDC);
+        let p = ui::current(GetParent(item.hwndItem).unwrap_or_default());
+        let edge = if item.itemState.0 & ODS_SELECTED.0 != 0 {
+            p.accent
         } else {
-            COLOR_3DSHADOW
+            p.muted
         };
-        FrameRect(item.hDC, &item.rcItem, GetSysColorBrush(outline));
+        FillRect(item.hDC, &item.rcItem, ui::brush(item.hDC, p.card));
+        ui::round(
+            item.hDC,
+            ui::inset(item.rcItem, 1),
+            px(11, GetDpiForWindow(item.hwndItem)),
+            color,
+            edge,
+        );
+        let _ = RestoreDC(item.hDC, saved);
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let mut r = item.rcItem;
             let inset = px(3, GetDpiForWindow(item.hwndItem));
