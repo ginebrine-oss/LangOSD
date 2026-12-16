@@ -52,6 +52,14 @@ pub fn system_light() -> bool {
         .unwrap_or(false)
 }
 
+pub fn light_theme(theme: Theme) -> bool {
+    match theme {
+        Theme::System => system_light(),
+        Theme::Dark => false,
+        Theme::Light => true,
+    }
+}
+
 struct Geometry {
     size: SIZE,
     pos: POINT,
@@ -178,21 +186,32 @@ impl Overlay {
     }
 
     pub fn preview_on(&mut self, target: HWND) -> Result<()> {
-        self.display(target, "UK", true)
+        let current = crate::detector::Detector::default().poll(true);
+        self.display(target, current.as_ref().map_or("UK", |s| &s.code), true)
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.visible.as_ref().is_some_and(|v| v.deadline.is_none())
     }
 
     pub fn set_preview(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             // SAFETY: The transient foreground handle is only a monitor hint.
             self.preview_on(unsafe { GetForegroundWindow() })?;
-        } else if self.visible.as_ref().is_some_and(|v| v.deadline.is_none()) {
+        } else if self.pinned() {
             self.hide();
         }
         Ok(())
     }
 
     pub fn show(&mut self, target: HWND, code: &str) -> Result<()> {
-        if self.visible.as_ref().is_some_and(|v| v.deadline.is_none()) {
+        if let Some(v) = &self.visible
+            && v.deadline.is_none()
+        {
+            // Keep the settings monitor and pinned lifetime across app changes.
+            if code != v.text {
+                self.display(v.target, code, true)?;
+            }
             return Ok(());
         }
         self.display(target, code, false)
@@ -204,23 +223,12 @@ impl Overlay {
             self.renderer
                 .layout(text, &c.font_family, c.scale_percent as f32 / 100.0)?;
         let g = placement(target, c, width)?;
-        let light = match c.theme {
-            Theme::System => system_light(),
-            Theme::Dark => false,
-            Theme::Light => true,
-        };
+        let light = light_theme(c.theme);
         trace!(
             "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
             g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
         );
-        let frame = self.renderer.draw(
-            &layout,
-            g.size,
-            g.dpi,
-            c.corner_radius_percent,
-            light,
-            c.opacity_percent,
-        )?;
+        let frame = self.renderer.draw(&layout, g.size, g.dpi, c, light)?;
         Ok((frame, g.pos))
     }
 
@@ -461,6 +469,13 @@ mod tests {
             let mut osd = Overlay::new()?;
             let target = GetForegroundWindow();
             osd.set_preview(true)?;
+            for code in ["EN", "RU", "WW", "UK"] {
+                osd.show(HWND::default(), code)?;
+                let v = osd.visible.as_ref().unwrap();
+                assert_eq!(v.text, code);
+                assert_eq!(v.target, target);
+                assert!(v.deadline.is_none() && !v.fading);
+            }
             assert_eq!(target, GetForegroundWindow());
             assert!(IsWindowVisible(osd.hwnd).as_bool());
             let mut r = RECT::default();

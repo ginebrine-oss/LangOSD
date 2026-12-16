@@ -1,5 +1,6 @@
 //! Direct2D draws into a top-down premultiplied BGRA surface.
 //! GDI only allocates the memory DC required by UpdateLayeredWindow.
+use crate::config::Config;
 use std::{mem::size_of, ptr};
 
 use windows::{
@@ -220,9 +221,8 @@ impl Renderer {
         layout: &IDWriteTextLayout,
         size: SIZE,
         dpi: u32,
-        radius: u8,
+        config: &Config,
         light: bool,
-        background_percent: u8,
     ) -> Result<Frame> {
         let frame = Frame::new(size)?;
         let dpi = dpi as f32;
@@ -245,12 +245,17 @@ impl Renderer {
         };
         // Supply straight RGBA to Direct2D. Its premultiplied target applies
         // alpha once, including grayscale coverage at the glyph boundaries.
-        let alpha = f32::from(background_percent) / 100.0;
-        let (bg, edge, fg) = if light {
-            (0xf7f7f8, color(0x000000, 0.12 * alpha), 0x18191b)
+        let alpha = f32::from(config.opacity_percent) / 100.0;
+        let (fg, bg) = config.colors(light);
+        // Weighted sRGB brightness keeps the stroke subtle even when a
+        // custom background has the opposite brightness to the theme.
+        let brightness = 299 * (bg >> 16) + 587 * ((bg >> 8) & 255) + 114 * (bg & 255);
+        let edge = if brightness >= 128_000 {
+            color(0, 0.12 * alpha)
         } else {
-            (0x1e1f22, color(0xffffff, 0.14 * alpha), 0xf3f4f6)
+            color(0xffffff, 0.14 * alpha)
         };
+        let radius = config.corner_radius_percent;
         let shape = |inset: f32| {
             let r = (height * 0.5 * (radius as f32 / 100.0) - inset).max(0.0);
             D2D1_ROUNDED_RECT {
@@ -273,7 +278,10 @@ impl Renderer {
             target.SetDpi(dpi, dpi);
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let background = target.CreateSolidColorBrush(&color(bg, alpha), None)?;
-            let border = target.CreateSolidColorBrush(&edge, None)?;
+            let border = config
+                .show_border
+                .then(|| target.CreateSolidColorBrush(&edge, None))
+                .transpose()?;
             let foreground = target.CreateSolidColorBrush(&color(fg, 1.0), None)?;
             layout.SetMaxWidth(width)?;
             layout.SetMaxHeight(height)?;
@@ -287,7 +295,9 @@ impl Renderer {
             target.BeginDraw();
             target.Clear(Some(&color(0, 0.0)));
             target.FillRoundedRectangle(&shape(0.0), &background);
-            target.DrawRoundedRectangle(&shape(0.5), &border, 1.0, None);
+            if let Some(border) = border {
+                target.DrawRoundedRectangle(&shape(0.5), &border, 1.0, None);
+            }
             target.DrawTextLayout(origin, layout, &foreground, D2D1_DRAW_TEXT_OPTIONS_NONE);
             target.EndDraw(None, None)?;
         }
@@ -350,7 +360,16 @@ mod tests {
             for light in [false, true] {
                 for percent in [25, 40, 92, 100] {
                     let (layout, _) = renderer.layout("UK", "", 1.0)?;
-                    let frame = renderer.draw(&layout, size, dpi, 35, light, percent)?;
+                    let frame = renderer.draw(
+                        &layout,
+                        size,
+                        dpi,
+                        &Config {
+                            opacity_percent: percent,
+                            ..Config::default()
+                        },
+                        light,
+                    )?;
                     let pixels = frame.pixels().as_chunks::<4>().0;
                     let alpha = (255.0 * f32::from(percent) / 100.0).round() as u8;
                     let bg = pixels[h / 2 * w + w / 8];
@@ -395,6 +414,42 @@ mod tests {
     }
 
     #[test]
+    fn custom_colors_without_border_keep_clean_edges() -> Result<()> {
+        let renderer = Renderer::new()?;
+        for dpi in [96, 120, 144, 192] {
+            let size = SIZE {
+                cx: (100 * dpi / 96) as i32,
+                cy: (60 * dpi / 96) as i32,
+            };
+            let w = size.cx as usize;
+            let (layout, _) = renderer.layout("EN", "", 1.0)?;
+            for opacity_percent in [25, 100] {
+                let mut config = Config {
+                    font_color: Some(0x0149fa),
+                    background_color: Some(0xff8040),
+                    show_border: false,
+                    opacity_percent,
+                    ..Config::default()
+                };
+                let frame = renderer.draw(&layout, size, dpi, &config, false)?;
+                let pixels = frame.pixels().as_chunks::<4>().0;
+                let bg = pixels[w / 2];
+                assert_eq!(bg, pixels[w * 5 + w / 2]);
+                if opacity_percent == 25 {
+                    assert_eq!(bg, [16, 32, 64, 64]);
+                }
+                assert!(pixels.contains(&[250, 73, 1, 255]));
+                assert_eq!(pixels[0], [0; 4]);
+                assert!(pixels[..w * 8].iter().any(|p| p[3] > 0 && p[3] < bg[3]));
+                config.show_border = true;
+                let bordered = renderer.draw(&layout, size, dpi, &config, false)?;
+                assert!(bordered.pixels()[4 * (w / 2) + 2] < bg[2]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn premultiplied_corners_and_centered_ink() -> Result<()> {
         let renderer = Renderer::new()?;
         for dpi in [96, 120, 144, 192] {
@@ -402,7 +457,16 @@ mod tests {
             let h = (60 * dpi / 96) as i32;
             for light in [false, true] {
                 let (layout, _) = renderer.layout("UK", "", 1.0)?;
-                let frame = renderer.draw(&layout, SIZE { cx: w, cy: h }, dpi, 35, light, 100)?;
+                let frame = renderer.draw(
+                    &layout,
+                    SIZE { cx: w, cy: h },
+                    dpi,
+                    &Config {
+                        opacity_percent: 100,
+                        ..Config::default()
+                    },
+                    light,
+                )?;
                 let data = frame.pixels();
                 assert_eq!(&data[..4], &[0; 4]);
                 let bg = if light {

@@ -1,5 +1,8 @@
 //! Native controls forward value-only notifications to our UI-thread loop.
 //! There are no borrowed Rust objects in GWLP_USERDATA or nested callbacks.
+mod colors;
+mod inputs;
+
 use std::{mem::size_of, sync::OnceLock};
 
 use crate::{
@@ -30,13 +33,22 @@ const SLIDERS: [(&str, i32, i32); 6] = [
     ("Size", 75, 150),
     ("Corner Radius", 0, 100),
     ("Background Opacity", 25, 100),
-    ("Duration", 6, 60),
+    ("Duration", 300, 3000),
 ];
 const SLIDER: i32 = 100;
 const THEME: i32 = 120;
 const FONT: i32 = 121;
 const START: i32 = 122;
 const RESET: i32 = 123;
+const FONT_SWATCH: i32 = 124;
+const BG_SWATCH: i32 = 125;
+const BORDER: i32 = 126;
+const NUMBER: i32 = 300;
+const NUMBERS: std::ops::Range<i32> = NUMBER..NUMBER + SLIDERS.len() as i32;
+const FONT_HEX: i32 = 306;
+const BG_HEX: i32 = 307;
+const EDIT_IDS: std::ops::Range<i32> = NUMBER..BG_HEX + 1;
+const COLOR_PICKED: u32 = WM_APP + 28;
 const COMMAND: u32 = WM_APP + 20;
 const SLIDE: u32 = WM_APP + 21;
 const HIDE: u32 = WM_APP + 22;
@@ -45,10 +57,10 @@ const TITLE: u32 = WM_APP + 24;
 const RESTORE: u32 = WM_APP + 25;
 const OPEN: u32 = WM_APP + 26;
 const TRAY_MENU: u32 = WM_APP + 27;
-const WIDTH: i32 = 472;
+const WIDTH: i32 = 488;
 const LABEL_WIDTH: i32 = 146;
 const RESET_ROW: i32 = 500;
-const ROWS: [(i32, Field); 8] = [
+const ROWS: [(i32, Field); 11] = [
     (SLIDER, Field::PositionX),
     (SLIDER + 1, Field::PositionY),
     (SLIDER + 2, Field::Size),
@@ -57,11 +69,17 @@ const ROWS: [(i32, Field); 8] = [
     (SLIDER + 5, Field::Duration),
     (THEME, Field::Theme),
     (FONT, Field::Font),
+    (FONT_HEX, Field::FontColor),
+    (BG_HEX, Field::BackgroundColor),
+    (BORDER, Field::ShowBorder),
 ];
 const RESET_IDS: std::ops::Range<i32> = RESET_ROW..RESET_ROW + ROWS.len() as i32;
 const RESET_GLYPH: PCWSTR = w!("\u{e777}"); // Reset in Segoe MDL2 Assets
-const HEIGHT: i32 = 374;
-const LABEL_RIGHT: u32 = 2;
+const HEIGHT: i32 = 432;
+const ROW_STEP: i32 = 32;
+fn row_y(i: i32) -> i32 {
+    14 + ROW_STEP * i
+}
 const ETCHED_LINE: u32 = 0x10;
 const LIVE_FRAME: usize = 11;
 const TRACK_POS: u32 = WM_USER; // TBM_GETPOS
@@ -72,6 +90,13 @@ fn style() -> WINDOW_STYLE {
 }
 fn px(dip: i32, dpi: u32) -> i32 {
     (dip * dpi as i32 + 48) / 96
+}
+
+// Keep the OS title bar at monitor DPI. Only compact the client area if
+// the scaled form would otherwise exceed this monitor's work area.
+fn fit_dpi(dpi: u32, width: i32, height: i32) -> u32 {
+    let limit = (width * 96 / WIDTH).min(height * 96 / HEIGHT);
+    dpi.min(limit.max(1) as u32)
 }
 
 fn control_font(dpi: u32, height: i32, family: PCWSTR) -> Result<HFONT> {
@@ -141,6 +166,7 @@ pub struct Settings {
     frame_pending: bool,
     show_msg: u32,
     open: bool,
+    picking: bool,
 }
 
 struct Window {
@@ -256,6 +282,7 @@ impl Settings {
             dirty: false,
             frame_pending: false,
             open: false,
+            picking: false,
         })
     }
 
@@ -306,7 +333,7 @@ impl Settings {
             w!("BUTTON"),
             "",
             WS_TABSTOP,
-            [426, y, 26, 25],
+            [442, y, 26, 25],
         )?;
         // TTF_SUBCLASS relays mouse events without a Rust callback. The
         // tooltip borrows this static string for the lifetime of the owner.
@@ -345,7 +372,7 @@ impl Settings {
         };
         for (i, (label, lo, hi)) in SLIDERS.iter().enumerate() {
             let i = i as i32;
-            let y = 16 + i * 35;
+            let y = row_y(i);
             self.add(
                 200 + i,
                 w!("STATIC"),
@@ -358,21 +385,25 @@ impl Settings {
                 TRACKBAR_CLASSW,
                 "",
                 WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
-                [170, y, 180, 27],
+                [170, y, 171, 27],
             )?;
             send(slider, TBM_SETRANGE, 1, (*lo | (*hi << 16)) as isize);
-            send(slider, TBM_SETPAGESIZE, 0, if i == 5 { 2 } else { 5 });
+            send(slider, TBM_SETPAGESIZE, 0, if i == 5 { 100 } else { 5 });
+            if i == 5 {
+                send(slider, TBM_SETLINESIZE, 0, 50);
+            }
+            self.add_edit(NUMBER + i, [349, y + 1, 51, 23])?;
             self.add(
-                300 + i,
+                320 + i,
                 w!("STATIC"),
-                "",
-                WINDOW_STYLE(LABEL_RIGHT),
-                [352, y + 4, 62, 23],
+                if i == 5 { "ms" } else { "%" },
+                WINDOW_STYLE(0),
+                [406, y + 3, 26, 23],
             )?;
             self.add_reset(tips, SLIDER + i, y)?;
         }
         let combo = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
-        for (id, label, y) in [(THEME, "Theme", 230), (FONT, "Font", 267)] {
+        for (id, label, y) in [(THEME, "Theme", row_y(6)), (FONT, "Font", row_y(7))] {
             self.add(
                 id + 100,
                 w!("STATIC"),
@@ -380,7 +411,7 @@ impl Settings {
                 WINDOW_STYLE(0),
                 [20, y + 4, LABEL_WIDTH, 23],
             )?;
-            self.add(id, w!("COMBOBOX"), "", combo, [170, y, 244, 260])?;
+            self.add(id, w!("COMBOBOX"), "", combo, [170, y, 260, 260])?;
             self.add_reset(tips, id, y)?;
         }
         for name in ["System", "Dark", "Light"] {
@@ -390,26 +421,56 @@ impl Settings {
         for name in &self.fonts {
             self.add_item(FONT, name)?;
         }
+        for (row, label, edit, button) in [
+            (8, "Font Color", FONT_HEX, FONT_SWATCH),
+            (9, "Background Color", BG_HEX, BG_SWATCH),
+        ] {
+            let y = row_y(row);
+            self.add(
+                200 + row,
+                w!("STATIC"),
+                label,
+                WINDOW_STYLE(0),
+                [20, y + 3, LABEL_WIDTH, 23],
+            )?;
+            self.add(
+                button,
+                w!("BUTTON"),
+                label,
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                [170, y, 25, 25],
+            )?;
+            self.add_edit(edit, [205, y + 1, 134, 23])?;
+            self.add_reset(tips, edit, y)?;
+        }
+        self.add(
+            BORDER,
+            w!("BUTTON"),
+            "Show Border",
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            [170, row_y(10), 200, 25],
+        )?;
+        self.add_reset(tips, BORDER, row_y(10))?;
         self.add(
             400,
             w!("STATIC"),
             "",
             WINDOW_STYLE(ETCHED_LINE),
-            [0, 310, WIDTH, 2],
+            [0, 372, WIDTH, 2],
         )?;
         self.add(
             START,
             w!("BUTTON"),
             "Start with Windows",
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            [20, 329, 214, 26],
+            [20, 390, 214, 26],
         )?;
         self.add(
             RESET,
             w!("BUTTON"),
             "Reset to Defaults",
             WS_TABSTOP,
-            [WIDTH - 170, 326, 150, 32],
+            [WIDTH - 170, 387, 150, 32],
         )?;
         Ok(())
     }
@@ -428,14 +489,9 @@ impl Settings {
         // controls switch to the new font before the old font is released.
         unsafe {
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let unit = |v| px(v, dpi);
-            let mut r = RECT {
-                right: unit(WIDTH),
-                bottom: unit(HEIGHT),
-                ..Default::default()
-            };
+            let mut r = RECT::default();
             AdjustWindowRectExForDpi(&mut r, style(), false, WINDOW_EX_STYLE(0), dpi)?;
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (frame_w, frame_h) = (r.right - r.left, r.bottom - r.top);
             let mut old = RECT::default();
             GetWindowRect(hwnd, &mut old)?;
             let mut info = MONITORINFO {
@@ -443,14 +499,28 @@ impl Settings {
                 ..Default::default()
             };
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut origin = (old.left, old.top);
-            if center && GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let a = info.rcWork;
-                origin = (
-                    a.left + (a.right - a.left - w).max(0) / 2,
-                    a.top + (a.bottom - a.top - h).max(0) / 2,
-                );
-            }
+            let has_work = GetMonitorInfoW(monitor, &mut info).as_bool();
+            let a = info.rcWork;
+            let client_dpi = if has_work {
+                fit_dpi(dpi, a.right - a.left - frame_w, a.bottom - a.top - frame_h)
+            } else {
+                dpi
+            };
+            let unit = |v| px(v, client_dpi);
+            let (w, h) = (unit(WIDTH) + frame_w, unit(HEIGHT) + frame_h);
+            let position = |prev: i32, low: i32, high: i32| {
+                if !has_work {
+                    prev
+                } else if center {
+                    low + (high - low).max(0) / 2
+                } else {
+                    prev.clamp(low, high.max(low))
+                }
+            };
+            let origin = (
+                position(old.left, a.left, a.right - w),
+                position(old.top, a.top, a.bottom - h),
+            );
             SetWindowPos(
                 hwnd,
                 None,
@@ -463,8 +533,8 @@ impl Settings {
             let icon = tray::icon(GetSystemMetricsForDpi(SM_CXSMICON, dpi))?;
             send(hwnd, WM_SETICON, 0, icon.0 as isize);
 
-            let font = control_font(dpi, 14, w!("Segoe UI"))?;
-            let reset_font = reset_button_font(dpi, font);
+            let font = control_font(client_dpi, 14, w!("Segoe UI"))?;
+            let reset_font = reset_button_font(client_dpi, font);
             for c in &self.controls {
                 let face = if RESET_IDS.contains(&c.id) {
                     let glyph = if reset_font == font {
@@ -505,29 +575,24 @@ impl Settings {
         }
     }
 
-    fn value_label(&self, index: i32, pos: i32) -> Result<()> {
-        let text = if index == 5 {
-            format!("{} ms", pos * 50)
-        } else {
-            format!("{pos}%")
-        };
-        unsafe { SetWindowTextW(self.control(300 + index), &HSTRING::from(text)) }
+    fn sync_swatches(&self) {
+        let (fg, bg) = self.config.colors(overlay::light_theme(self.config.theme));
+        colors::update(self.control(FONT_SWATCH), fg);
+        colors::update(self.control(BG_SWATCH), bg);
     }
 
     fn sync(&self) -> Result<()> {
         let c = &self.config;
-        let values = [
-            c.pos_x_percent.round() as i32,
-            c.pos_y_percent.round() as i32,
-            c.scale_percent as i32,
-            c.corner_radius_percent as i32,
-            c.opacity_percent as i32,
-            ((c.duration_ms + 25) / 50) as i32,
-        ];
-        for (i, pos) in values.into_iter().enumerate() {
-            send(self.control(SLIDER + i as i32), TBM_SETPOS, 1, pos as isize);
-            self.value_label(i as i32, pos)?;
-        }
+        self.sync_numbers()?;
+        self.sync_edit(FONT_HEX)?;
+        self.sync_edit(BG_HEX)?;
+        self.sync_swatches();
+        send(
+            self.control(BORDER),
+            BM_SETCHECK,
+            usize::from(c.show_border),
+            0,
+        );
         let theme = match c.theme {
             Theme::System => 0,
             Theme::Dark => 1,
@@ -545,13 +610,12 @@ impl Settings {
 
     fn sync_resets(&self) {
         let defaults = Config::default();
-        let mut any = false;
+        let any = self.config != defaults;
         // SAFETY: All controls are owned by this UI thread. Inspect the
         // child's own style because its parent may still be hidden on open.
         unsafe {
             for (i, &(control, field)) in ROWS.iter().enumerate() {
                 let changed = field.changed(&self.config, &defaults);
-                any |= changed;
                 let button = self.control(RESET_ROW + i as i32);
                 let visible = GetWindowLongW(button, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
                 if changed != visible {
@@ -622,6 +686,14 @@ impl Settings {
     }
 
     fn close(&mut self, osd: &mut Overlay) -> Result<()> {
+        let focus = unsafe { GetFocus() };
+        if let Some(edit) = self
+            .controls
+            .iter()
+            .find(|c| c.hwnd == focus && EDIT_IDS.contains(&c.id))
+        {
+            self.commit_edit(edit.id, osd)?;
+        }
         self.save();
         if self.frame_pending {
             self.apply_frame(osd)?;
@@ -639,16 +711,8 @@ impl Settings {
             return Ok(());
         }
         let pos = send(self.control(id), TRACK_POS, 0, 0) as i32;
-        match i {
-            0 => self.config.pos_x_percent = pos as f32,
-            1 => self.config.pos_y_percent = pos as f32,
-            2 => self.config.scale_percent = pos as u16,
-            3 => self.config.corner_radius_percent = pos as u8,
-            4 => self.config.opacity_percent = pos as u8,
-            5 => self.config.duration_ms = (pos * 50) as u32,
-            _ => unreachable!(),
-        }
-        self.value_label(i, pos)?;
+        inputs::set_number(&mut self.config, i as usize, pos);
+        self.sync_edit(NUMBER + i)?;
         self.sync_resets();
         self.dirty = true;
         if end {
@@ -681,12 +745,29 @@ impl Settings {
         let id = (wp & 0xffff) as i32;
         let code = (wp >> 16) as u32;
         match (id, code) {
+            (id, EN_KILLFOCUS) if EDIT_IDS.contains(&id) => return self.commit_edit(id, osd),
+            (id @ (FONT_SWATCH | BG_SWATCH), BN_CLICKED) => {
+                if !self.picking {
+                    let (fg, bg) = self.config.colors(overlay::light_theme(self.config.theme));
+                    colors::choose(
+                        self.window.hwnd,
+                        id,
+                        if id == FONT_SWATCH { fg } else { bg },
+                    )?;
+                    self.picking = true;
+                }
+                return Ok(());
+            }
+            (BORDER, BN_CLICKED) => {
+                self.config.show_border = send(self.control(BORDER), BM_GETCHECK, 0, 0) == 1;
+            }
             (THEME, CBN_SELCHANGE) => {
                 self.config.theme = match send(self.control(THEME), CB_GETCURSEL, 0, 0) {
                     1 => Theme::Dark,
                     2 => Theme::Light,
                     _ => Theme::System,
-                }
+                };
+                self.sync_swatches();
             }
             (FONT, CBN_SELCHANGE) => {
                 let index = send(self.control(FONT), CB_GETCURSEL, 0, 0);
@@ -720,6 +801,10 @@ impl Settings {
             (id, _) if id == IDCANCEL.0 => return self.close(osd),
             _ => return Ok(()),
         }
+        self.finish_change(osd)
+    }
+
+    fn finish_change(&mut self, osd: &mut Overlay) -> Result<()> {
         self.sync_resets();
         self.dirty = true;
         self.save();
@@ -750,6 +835,26 @@ impl Settings {
                     }
                     _ => (),
                 },
+                COLOR_PICKED if self.picking => {
+                    self.picking = false;
+                    if self.open && (0..=0xffffff).contains(&msg.lParam.0) {
+                        let rgb = Some(msg.lParam.0 as u32);
+                        let id = match msg.wParam.0 as i32 {
+                            FONT_SWATCH => {
+                                self.config.font_color = rgb;
+                                FONT_HEX
+                            }
+                            BG_SWATCH => {
+                                self.config.background_color = rgb;
+                                BG_HEX
+                            }
+                            _ => return Ok(true),
+                        };
+                        self.sync_edit(id)?;
+                        self.sync_swatches();
+                        self.finish_change(osd)?;
+                    }
+                }
                 HIDE => self.close(osd)?,
                 COMMAND if self.open => self.command(msg.wParam.0, osd)?,
                 SLIDE if self.open => self.slide(
@@ -761,12 +866,23 @@ impl Settings {
                     self.layout(false)?;
                     osd.update_config(self.config.clone())?;
                 }
-                TITLE if self.open => self.title(),
+                TITLE if self.open => {
+                    self.title();
+                    self.sync_swatches();
+                }
                 _ => return Ok(false),
             }
             return Ok(true);
         }
         if self.open && (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
+            // Handle edit keys before IsDialogMessageW translates Enter
+            // into a default button click or Escape into IDCANCEL.
+            if msg.message == WM_KEYDOWN && matches!(msg.wParam.0, 13 | 27 | 65) {
+                let id = unsafe { GetDlgCtrlID(msg.hwnd) };
+                if EDIT_IDS.contains(&id) && msg.hwnd == self.control(id) {
+                    return self.edit_key(id, msg.wParam.0, osd);
+                }
+            }
             // SAFETY: Let the dialog manager implement keyboard navigation,
             // including Esc/IDCANCEL and normal combo-box drop-down behavior.
             return Ok(unsafe { IsDialogMessageW(hwnd, msg) }.as_bool());
@@ -802,7 +918,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     None => return LRESULT(0),
                 }
             }
+            WM_DRAWITEM if matches!(wp.0 as i32, FONT_SWATCH | BG_SWATCH) && lp.0 != 0 => {
+                // SAFETY: Win32 lends this structure only for this paint call.
+                colors::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+                return LRESULT(1);
+            }
             WM_CLOSE => (HIDE, 0),
+            WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_CHANGE | EN_UPDATE) => {
+                return LRESULT(0);
+            }
             WM_COMMAND => (COMMAND, 0),
             WM_HSCROLL if lp.0 != 0 => (SLIDE, GetDlgCtrlID(HWND(lp.0 as _)) as isize),
             WM_DPICHANGED if lp.0 != 0 => {
@@ -920,6 +1044,42 @@ mod tests {
     }
 
     #[test]
+    fn reset_availability_matches_all_eleven_fields() {
+        let defaults = Config::default();
+        let mut c = Config {
+            pos_x_percent: 1.0,
+            pos_y_percent: 2.0,
+            scale_percent: 120,
+            corner_radius_percent: 70,
+            opacity_percent: 25,
+            duration_ms: 620,
+            theme: Theme::Light,
+            font_family: "Consolas".into(),
+            font_color: Some(0xff0000),
+            background_color: Some(0),
+            show_border: false,
+        };
+        for (i, (_, field)) in ROWS.iter().enumerate() {
+            assert_ne!(c, defaults);
+            assert!(field.changed(&c, &defaults));
+            field.reset(&mut c);
+            assert_eq!(c != defaults, i + 1 < ROWS.len());
+        }
+        assert_eq!(c, defaults);
+    }
+
+    #[test]
+    fn compact_form_fits_short_work_areas() {
+        for dpi in [96, 120, 144, 192] {
+            for (w, h) in [(1250, 660), (900, 720), (1920, 980), (2560, 1400)] {
+                let client = fit_dpi(dpi, w, h);
+                assert!(px(WIDTH, client) <= w && px(HEIGHT, client) <= h);
+                assert_eq!(client == dpi, px(WIDTH, dpi) <= w && px(HEIGHT, dpi) <= h);
+            }
+        }
+    }
+
+    #[test]
     fn controls_fit_at_supported_scales() {
         for dpi in [96, 120, 144, 192] {
             // SAFETY: Restore the original selection before releasing the
@@ -933,8 +1093,12 @@ mod tests {
                 for (text, width) in labels.chain([
                     ("Theme", LABEL_WIDTH),
                     ("Font", LABEL_WIDTH),
-                    ("3000 ms", 62),
-                    ("150%", 62),
+                    ("Font Color", LABEL_WIDTH),
+                    ("Background Color", LABEL_WIDTH),
+                    ("Show Border", 160),
+                    ("#FFFFFF", 122),
+                    ("3000", 43),
+                    ("ms", 26),
                     ("Reset to Defaults", 140),
                     ("Start with Windows", 180),
                 ]) {
@@ -956,10 +1120,14 @@ mod tests {
                 let _ = DeleteObject(font.into());
                 let _ = DeleteDC(dc);
             }
-            assert!(px(352, dpi) + px(62, dpi) < px(426, dpi));
-            assert!(px(426, dpi) + px(26, dpi) < px(WIDTH, dpi));
-            assert!(px(326, dpi) + px(32, dpi) < px(HEIGHT, dpi));
-            assert!(px(16 + 5 * 35, dpi) + px(27, dpi) < px(230, dpi));
+            assert!(px(349, dpi) + px(51, dpi) < px(406, dpi));
+            assert!(px(406, dpi) + px(26, dpi) < px(442, dpi));
+            assert!(px(442, dpi) + px(26, dpi) < px(WIDTH, dpi));
+            assert!(px(row_y(10), dpi) + px(25, dpi) < px(372, dpi));
+            assert!(px(387, dpi) + px(32, dpi) < px(HEIGHT, dpi));
+            for i in 0..10 {
+                assert!(px(row_y(i), dpi) + px(27, dpi) < px(row_y(i + 1), dpi));
+            }
         }
     }
 }

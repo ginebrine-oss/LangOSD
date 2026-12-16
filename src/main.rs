@@ -101,7 +101,7 @@ fn run(preview: bool) -> Result<()> {
         None
     } else {
         trace!("[start] poll={POLL_MS}ms");
-        detector.poll();
+        detector.poll(false);
         // SAFETY: A thread timer queues WM_TIMER without invoking a callback.
         let id = unsafe { SetTimer(None, 0, POLL_MS, None) };
         if id == 0 {
@@ -119,7 +119,7 @@ fn run(preview: bool) -> Result<()> {
             _ => {}
         }
         if msg.message == WM_TIMER && msg.hwnd.is_invalid() && Some(msg.wParam.0) == timer {
-            if let Some(change) = detector.poll()
+            if let Some(change) = detector.poll(osd.pinned())
                 && let Err(error) = osd.show(change.window, &change.code)
             {
                 trace!("[error] show: {error}");

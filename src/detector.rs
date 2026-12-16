@@ -43,6 +43,23 @@ impl History {
         }
     }
 
+    fn observe(&mut self, target: Target, hkl: HKL, preview: bool) -> Option<ShowLayout> {
+        // A preview follows the focused layout even on a new baseline.
+        // Normal notifications still require a change in the same editor.
+        let baseline = self.0.map(|(prev, _)| prev) != Some(target);
+        if !(self.changed(target, hkl) || preview && baseline) {
+            return None;
+        }
+        let code = language(hkl).unwrap_or_else(|| {
+            trace!("[locale] no two-letter code for {hkl:?}");
+            if preview { "UK" } else { "??" }.into()
+        });
+        Some(ShowLayout {
+            window: target.window,
+            code,
+        })
+    }
+
     fn changed(&mut self, target: Target, layout: HKL) -> bool {
         let old = self.0.replace((target, layout));
         match old {
@@ -76,7 +93,7 @@ enum Kind {
 }
 
 impl Detector {
-    pub fn poll(&mut self) -> Option<ShowLayout> {
+    pub fn poll(&mut self, preview: bool) -> Option<ShowLayout> {
         // SAFETY: HWNDs are borrowed snapshots. Invalid handles are skipped.
         let window = unsafe { GetForegroundWindow() };
         if window.is_invalid() {
@@ -109,6 +126,9 @@ impl Detector {
             // Keep the previous sample until the user returns from the taskbar.
             Kind::Flyout => return None,
             Kind::Frame => frame_thread(window, owner, pid)?,
+            // Settings and its common dialog can temporarily have no focused
+            // child. Their input belongs to the foreground owner thread.
+            Kind::App if preview && pid == std::process::id() => owner,
             Kind::App => editor_thread(window, owner)?,
         };
         let target = Target {
@@ -121,14 +141,7 @@ impl Detector {
         if hkl.is_invalid() || unsafe { GetForegroundWindow() } != window {
             return None;
         }
-        if !self.history.changed(target, hkl) {
-            return None;
-        }
-        let code = language(hkl).unwrap_or_else(|| {
-            trace!("[locale] no two-letter code for {hkl:?}");
-            "??".into()
-        });
-        Some(ShowLayout { window, code })
+        self.history.observe(target, hkl, preview)
     }
 }
 
@@ -345,6 +358,20 @@ mod tests {
         assert!(history.changed(editor, UK));
         assert!(!history.changed(editor, UK));
         assert!(!history.changed(target(2), EN));
+    }
+
+    #[test]
+    fn pinned_preview_tracks_layout_across_apps_without_normal_alt_tab_events() {
+        let mut h = History::default();
+        let ru = HKL(0x04190419usize as _);
+        assert_eq!(h.observe(target(1), EN, true).unwrap().code, "EN");
+        assert!(h.observe(target(1), EN, true).is_none());
+        assert_eq!(h.observe(target(1), UK, true).unwrap().code, "UK");
+        h.foreground(target(3).window, Kind::Flyout);
+        assert_eq!(h.observe(target(1), ru, true).unwrap().code, "RU");
+        assert_eq!(h.observe(target(2), EN, true).unwrap().code, "EN");
+        assert!(h.observe(target(1), UK, false).is_none());
+        assert_eq!(h.observe(target(1), EN, false).unwrap().code, "EN");
     }
 
     #[test]

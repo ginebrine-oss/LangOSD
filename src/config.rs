@@ -13,6 +13,20 @@ pub enum Theme {
     Light,
 }
 
+// Store RGB in display order, 0xRRGGBB. None follows the active theme.
+pub fn parse_hex(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+pub fn hex(color: Option<u32>) -> String {
+    color.map_or_else(String::new, |rgb| format!("#{rgb:06X}"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub pos_x_percent: f32,
@@ -23,6 +37,9 @@ pub struct Config {
     pub opacity_percent: u8,
     pub theme: Theme,
     pub font_family: String,
+    pub font_color: Option<u32>,
+    pub background_color: Option<u32>,
+    pub show_border: bool,
 }
 
 impl Default for Config {
@@ -36,6 +53,9 @@ impl Default for Config {
             opacity_percent: 92,
             theme: Theme::System,
             font_family: String::new(),
+            font_color: None,
+            background_color: None,
+            show_border: true,
         }
     }
 }
@@ -50,6 +70,9 @@ pub enum Field {
     Duration,
     Theme,
     Font,
+    FontColor,
+    BackgroundColor,
+    ShowBorder,
 }
 
 impl Field {
@@ -65,6 +88,9 @@ impl Field {
             Self::Duration => c.duration_ms != d.duration_ms,
             Self::Theme => c.theme != d.theme,
             Self::Font => c.font_family != d.font_family,
+            Self::FontColor => c.font_color != d.font_color,
+            Self::BackgroundColor => c.background_color != d.background_color,
+            Self::ShowBorder => c.show_border != d.show_border,
         }
     }
 
@@ -79,12 +105,27 @@ impl Field {
             Self::Duration => c.duration_ms = d.duration_ms,
             Self::Theme => c.theme = d.theme,
             Self::Font => c.font_family = d.font_family,
+            Self::FontColor => c.font_color = d.font_color,
+            Self::BackgroundColor => c.background_color = d.background_color,
+            Self::ShowBorder => c.show_border = d.show_border,
         }
     }
 }
 
 impl Config {
-    // Shared by the file reader, the writer and future GUI controls.
+    pub fn colors(&self, light: bool) -> (u32, u32) {
+        let (fg, bg) = if light {
+            (0x18191b, 0xf7f7f8)
+        } else {
+            (0xf3f4f6, 0x1e1f22)
+        };
+        (
+            self.font_color.unwrap_or(fg),
+            self.background_color.unwrap_or(bg),
+        )
+    }
+
+    // Shared by the file reader, writer and live preview.
     pub fn validated(mut self) -> Self {
         fn position(v: f32, fallback: f32) -> f32 {
             if v.is_finite() {
@@ -102,6 +143,8 @@ impl Config {
         if self.font_family.len() > 1024 || self.font_family.chars().any(char::is_control) {
             self.font_family.clear();
         }
+        self.font_color = self.font_color.filter(|rgb| *rgb <= 0xffffff);
+        self.background_color = self.background_color.filter(|rgb| *rgb <= 0xffffff);
         self.opacity_percent = self.opacity_percent.clamp(25, 100);
         self
     }
@@ -142,6 +185,13 @@ impl Config {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let color = |name: &str| table.get(name).and_then(Value::as_str).and_then(parse_hex);
+        c.font_color = color("font_color");
+        c.background_color = color("background_color");
+        c.show_border = table
+            .get("show_border")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         c.theme = match table.get("theme").and_then(Value::as_str) {
             Some(s) if s.eq_ignore_ascii_case("dark") => Theme::Dark,
             Some(s) if s.eq_ignore_ascii_case("light") => Theme::Light,
@@ -160,13 +210,17 @@ impl Config {
         };
         format!(
             "pos_x_percent = {:?}\npos_y_percent = {:?}\ncorner_radius_percent = {}\n\
-            duration_ms = {}\nscale_percent = {}\nopacity_percent = {}\ntheme = \"{theme}\"\nfont_family = \"{font}\"\n",
+            duration_ms = {}\nscale_percent = {}\nopacity_percent = {}\ntheme = \"{theme}\"\nfont_family = \"{font}\"\n\
+            font_color = \"{}\"\nbackground_color = \"{}\"\nshow_border = {}\n",
             c.pos_x_percent,
             c.pos_y_percent,
             c.corner_radius_percent,
             c.duration_ms,
             c.scale_percent,
-            c.opacity_percent
+            c.opacity_percent,
+            hex(c.font_color),
+            hex(c.background_color),
+            c.show_border,
         )
     }
 }
@@ -234,6 +288,9 @@ mod tests {
             duration_ms: 1250,
             theme: Theme::Light,
             font_family: "Consolas".into(),
+            font_color: Some(0x092ffa),
+            background_color: Some(0),
+            show_border: false,
         };
 
         let check = |field: Field, restore: fn(&mut Config, &Config)| {
@@ -258,6 +315,32 @@ mod tests {
         check(Field::Duration, |c, d| c.duration_ms = d.duration_ms);
         check(Field::Theme, |c, d| c.theme = d.theme);
         check(Field::Font, |c, d| c.font_family = d.font_family.clone());
+        check(Field::FontColor, |c, d| c.font_color = d.font_color);
+        check(Field::BackgroundColor, |c, d| {
+            c.background_color = d.background_color
+        });
+        check(Field::ShowBorder, |c, d| c.show_border = d.show_border);
+    }
+
+    #[test]
+    fn colors_normalize_and_fall_back_independently() {
+        let c = Config::parse("font_color='0aBcDF'\nbackground_color='#ffeE01'\nshow_border=false");
+        assert_eq!(c.colors(false), (0x0abcdf, 0xffee01));
+        assert!(!c.show_border);
+        let text = c.encode();
+        assert!(text.contains("\"#0ABCDF\"") && text.contains("\"#FFEE01\""));
+        assert_eq!(Config::parse(&text), c);
+        for s in [
+            "", "##ffaacc", "+abcde", "123", "12345g", "00000000", "é1234",
+        ] {
+            let c = Config::parse(&format!(
+                "font_color='{s}'\nbackground_color='{s}'\nshow_border='no'"
+            ));
+            assert_eq!(c, Config::default());
+        }
+        let c = Config::parse("font_color=12\nbackground_color='000000'");
+        assert_eq!(c.colors(true), (0x18191b, 0));
+        assert_eq!(c.colors(false), (0xf3f4f6, 0));
     }
 
     #[test]
