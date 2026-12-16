@@ -71,6 +71,7 @@ pub struct Detector {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     App,
+    Notepad,
     Frame,
     Flyout,
 }
@@ -109,6 +110,7 @@ impl Detector {
             // Keep the previous sample until the user returns from the taskbar.
             Kind::Flyout => return None,
             Kind::Frame => frame_thread(window, owner, pid)?,
+            Kind::Notepad => editor_thread(window, owner)?,
             Kind::App => owner,
         };
         let target = Target {
@@ -141,6 +143,7 @@ fn class_name(window: HWND) -> String {
 
 fn classify(class: &str, pid: u32) -> Kind {
     match class {
+        "Notepad" => Kind::Notepad,
         "ApplicationFrameWindow" => Kind::Frame,
         "Shell_TrayWnd"
         | "Shell_SecondaryTrayWnd"
@@ -159,6 +162,29 @@ fn classify(class: &str, pid: u32) -> Kind {
             Kind::Flyout
         }
         _ => Kind::App,
+    }
+}
+
+// Modern Notepad hosts RichEdit on a second thread in the same process.
+// Query the actual focus instead of picking a child from an inactive tab.
+// A transient missing focus must not replace the last editor sample.
+fn editor_thread(window: HWND, owner: u32) -> Option<u32> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The owner comes from the current foreground HWND. Validate
+    // the borrowed focus against that window and skip stale handles.
+    unsafe {
+        GetGUIThreadInfo(owner, &mut info).ok()?;
+        if info.hwndFocus == window {
+            return Some(owner);
+        }
+        if info.hwndFocus.is_invalid() || !IsChild(window, info.hwndFocus).as_bool() {
+            return None;
+        }
+        let thread = GetWindowThreadProcessId(info.hwndFocus, None);
+        (thread != 0).then_some(thread)
     }
 }
 
@@ -296,6 +322,23 @@ mod tests {
         assert!(!h.changed(target(1), EN));
         assert!(!h.changed(target(2), UK));
         assert!(!h.changed(target(1), EN));
+    }
+
+    #[test]
+    fn notepad_follows_the_editor_with_a_stable_owner() {
+        assert!(classify("Notepad", 0) == Kind::Notepad);
+        let mut history = History::default();
+        let editor = Target {
+            input: 12,
+            ..target(1)
+        };
+        assert!(!history.changed(editor, EN));
+        // A shell popup suspends sampling without replacing the input thread.
+        history.foreground(target(2).window, Kind::Flyout);
+        history.foreground(editor.window, Kind::Notepad);
+        assert!(history.changed(editor, UK));
+        assert!(!history.changed(editor, UK));
+        assert!(!history.changed(target(2), EN));
     }
 
     #[test]
