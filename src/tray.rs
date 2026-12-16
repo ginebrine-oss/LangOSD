@@ -8,10 +8,35 @@ use windows::{
     core::{PCWSTR, Result, w},
 };
 
+const ICON_ID: u32 = 1;
 pub const CALLBACK: u32 = WM_APP + 10;
 pub const RETRY: usize = 10;
 pub const SETTINGS: u32 = 1;
 pub const EXIT: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Menu,
+    Settings,
+}
+
+pub fn click(wp: WPARAM, lp: LPARAM) -> Option<Click> {
+    let event = lp.0 as u16 as u32;
+    let packed_id = (lp.0 >> 16) as u16 as u32;
+    // We register the legacy protocol: wParam = uID, lParam = event.
+    // For v4 the nonzero ID occupies HIWORD(lParam) and wParam is a point.
+    // Choose exactly one menu trigger per protocol, even if both events arrive.
+    let menu_event = match packed_id {
+        0 if wp.0 == ICON_ID as usize => WM_RBUTTONUP,
+        ICON_ID => WM_CONTEXTMENU,
+        _ => return None,
+    };
+    match event {
+        WM_LBUTTONDBLCLK => Some(Click::Settings),
+        e if e == menu_event => Some(Click::Menu),
+        _ => None,
+    }
+}
 
 pub fn icon(size: i32) -> Result<HICON> {
     // SAFETY: Resource 101 is linked by build.rs. LR_SHARED gives Windows
@@ -37,7 +62,7 @@ impl Tray {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
-            uID: 1,
+            uID: ICON_ID,
             uCallbackMessage: CALLBACK,
             uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
             hIcon: icon(unsafe { GetSystemMetrics(SM_CXSMICON) })?,
@@ -104,5 +129,36 @@ impl Drop for Tray {
             let _ = KillTimer(Some(self.0.hWnd), RETRY);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_packed_notifications_emit_one_menu_per_click() {
+        let point = WPARAM((1323 << 16) | (-120i16 as u16 as usize));
+        for (wp, high) in [(WPARAM(1), 0), (point, ICON_ID << 16)] {
+            let events = [
+                WM_RBUTTONDOWN,
+                WM_RBUTTONUP,
+                WM_CONTEXTMENU,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_LBUTTONDBLCLK,
+                WM_LBUTTONUP,
+            ];
+            let actions: Vec<_> = events
+                .into_iter()
+                .filter_map(|event| click(wp, LPARAM((high | event) as isize)))
+                .collect();
+            assert_eq!(actions, [Click::Menu, Click::Settings]);
+        }
+        assert_eq!(click(WPARAM(2), LPARAM(WM_RBUTTONUP as isize)), None);
+        assert_eq!(
+            click(point, LPARAM(((2 << 16) | WM_CONTEXTMENU) as isize)),
+            None
+        );
     }
 }

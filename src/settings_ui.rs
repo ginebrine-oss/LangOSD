@@ -39,6 +39,7 @@ const RESIZE: u32 = WM_APP + 23;
 const TITLE: u32 = WM_APP + 24;
 const RESTORE: u32 = WM_APP + 25;
 const OPEN: u32 = WM_APP + 26;
+const TRAY_MENU: u32 = WM_APP + 27;
 const WIDTH: i32 = 432;
 const HEIGHT: i32 = 374;
 const LABEL_RIGHT: u32 = 2;
@@ -105,6 +106,12 @@ impl Settings {
     pub fn new(config: Config) -> Result<Self> {
         // SAFETY: Register a top-level (not message-only) window so it can
         // receive Explorer's broadcast even when settings are hidden.
+        let show_msg = instance::show_message();
+        let restore =
+            *TASKBAR.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+        if show_msg == 0 || restore == 0 {
+            return Err(Error::from_thread());
+        }
         let hwnd = unsafe {
             if !InitCommonControlsEx(&INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -112,11 +119,6 @@ impl Settings {
             })
             .as_bool()
             {
-                return Err(Error::from_thread());
-            }
-            let show_msg = instance::show_message();
-            let restore = *TASKBAR.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
-            if show_msg == 0 || restore == 0 {
                 return Err(Error::from_thread());
             }
             let module = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -151,12 +153,21 @@ impl Settings {
             hwnd,
             font: HFONT::default(),
         };
+        // SAFETY: Scope the UIPI exceptions to this owner and three pointer-free
+        // notifications. Never allow generic commands or internal menu actions.
+        for message in [tray::CALLBACK, restore, show_msg] {
+            if let Err(error) =
+                unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None) }
+            {
+                trace!("[tray] filter {message:#x}: {error}");
+            }
+        }
         let tray = Tray::new(hwnd)?;
         Ok(Self {
             window,
             tray,
             config,
-            show_msg: instance::show_message(),
+            show_msg,
             controls: Vec::new(),
             fonts: Vec::new(),
             dirty: false,
@@ -569,23 +580,16 @@ impl Settings {
                 }
                 WM_KEYDOWN if msg.wParam.0 == 27 && self.open => self.close(osd)?,
                 WM_TIMER if msg.wParam.0 == tray::RETRY => self.tray.restore(),
-                tray::CALLBACK => {
-                    let action = match msg.lParam.0 as u32 {
-                        WM_LBUTTONDBLCLK => tray::SETTINGS,
-                        WM_RBUTTONUP => self.tray.menu()?,
-                        _ => 0,
-                    };
-                    match action {
-                        tray::SETTINGS => self.open(osd)?,
-                        tray::EXIT => {
-                            self.save();
-                            unsafe {
-                                PostQuitMessage(0);
-                            }
+                TRAY_MENU => match self.tray.menu()? {
+                    tray::SETTINGS => self.open(osd)?,
+                    tray::EXIT => {
+                        self.save();
+                        unsafe {
+                            PostQuitMessage(0);
                         }
-                        _ => (),
                     }
-                }
+                    _ => (),
+                },
                 HIDE => self.close(osd)?,
                 COMMAND if self.open => self.command(msg.wParam.0, osd)?,
                 SLIDE if self.open => self.slide(
@@ -616,6 +620,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     // to the outer event loop; Win32 may re-enter this procedure at any time.
     unsafe {
         let (event, data) = match msg {
+            // Explorer can notify WndProc directly during GetMessageW. Never
+            // enter a modal menu here. Both sent and dispatched callbacks
+            // become a single private event handled by the outer UI loop.
+            tray::CALLBACK => {
+                trace!(
+                    "[tray] wparam={:#x} loword={:#x} hiword={:#x} lparam={:#x} loword={:#x} hiword={:#x} send_flags={:#x}",
+                    wp.0,
+                    wp.0 as u16,
+                    (wp.0 >> 16) as u16,
+                    lp.0,
+                    lp.0 as u16,
+                    (lp.0 >> 16) as u16,
+                    InSendMessageEx(None)
+                );
+                match tray::click(wp, lp) {
+                    Some(tray::Click::Settings) => (OPEN, 0),
+                    Some(tray::Click::Menu) => (TRAY_MENU, 0),
+                    None => return LRESULT(0),
+                }
+            }
             WM_CLOSE => (HIDE, 0),
             WM_COMMAND => (COMMAND, 0),
             WM_HSCROLL if lp.0 != 0 => (SLIDE, GetDlgCtrlID(HWND(lp.0 as _)) as isize),
@@ -650,6 +674,88 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shell_notify_bypasses_the_queue_but_wndproc_forwards_each_action_once() -> Result<()> {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        // SAFETY: This private hidden window uses the production window proc.
+        // The sender gets only its numeric HWND, never a Rust pointer. It
+        // finishes before the owning thread destroys the window.
+        unsafe {
+            let name = w!("LangOSD.TrayRoutingTest");
+            let module = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                hInstance: module,
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                name,
+                w!(""),
+                style(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(module),
+                None,
+            )?;
+            let owner = Window {
+                hwnd,
+                font: HFONT::default(),
+            };
+            let handle = hwnd.0 as usize;
+            // SendNotifyMessageW from a different thread reproduces the
+            // ISMEX_NOTIFY path observed with Explorer. PostMessage alone
+            // would have passed even with the old queue-only receiver.
+            thread::spawn(move || {
+                for event in [
+                    WM_RBUTTONDOWN,
+                    WM_RBUTTONUP,
+                    WM_LBUTTONDOWN,
+                    WM_LBUTTONUP,
+                    WM_LBUTTONDBLCLK,
+                    WM_LBUTTONUP,
+                ] {
+                    SendNotifyMessageW(
+                        HWND(handle as _),
+                        tray::CALLBACK,
+                        WPARAM(1),
+                        LPARAM(event as isize),
+                    )
+                    .unwrap();
+                }
+            })
+            .join()
+            .unwrap();
+            let mut events = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut msg = MSG::default();
+            loop {
+                // PeekMessage delivers nonqueued notifications first, even
+                // though its filter selects only our two internal messages.
+                if PeekMessageW(&mut msg, Some(hwnd), OPEN, TRAY_MENU, PM_REMOVE).as_bool() {
+                    events.push(msg.message);
+                } else if events.len() >= 2 || Instant::now() >= deadline {
+                    break;
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(owner);
+            UnregisterClassW(name, Some(module))?;
+            assert_eq!(events, [TRAY_MENU, OPEN]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn controls_fit_at_supported_scales() {
         for dpi in [96, 120, 144, 192] {

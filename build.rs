@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for file in ["langosd.rc", "langosd.ico", "langosd.manifest"] {
+    for file in ["langosd.rc", "assets/app.ico", "langosd.manifest"] {
         println!("cargo:rerun-if-changed={file}");
     }
     println!("cargo:rerun-if-env-changed=RC");
