@@ -101,9 +101,10 @@ fn placement(target: HWND, config: &Config, required_width: f32) -> Result<Geome
     }
 }
 
-fn opacity(maximum: u8, elapsed: Duration) -> u8 {
+// SourceConstantAlpha affects the complete frame only during fade-out.
+fn fade_alpha(elapsed: Duration) -> u8 {
     let remaining = 1.0 - (elapsed.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
-    (255.0 * maximum as f32 / 100.0 * remaining * remaining).round() as u8
+    (255.0 * remaining * remaining).round() as u8
 }
 
 struct Visible {
@@ -212,19 +213,20 @@ impl Overlay {
             "[draw] {text} light={light} dpi={} pos={},{} size={}x{}",
             g.dpi, g.pos.x, g.pos.y, g.size.cx, g.size.cy
         );
-        let frame = self
-            .renderer
-            .draw(&layout, g.size, g.dpi, c.corner_radius_percent, light)?;
+        let frame = self.renderer.draw(
+            &layout,
+            g.size,
+            g.dpi,
+            c.corner_radius_percent,
+            light,
+            c.opacity_percent,
+        )?;
         Ok((frame, g.pos))
     }
 
     fn display(&mut self, target: HWND, text: &str, pinned: bool) -> Result<()> {
         let (frame, pos) = self.render(target, text)?;
-        frame.present(
-            self.hwnd,
-            pos,
-            opacity(self.config.opacity_percent, Duration::ZERO),
-        )?;
+        frame.present(self.hwnd, pos, fade_alpha(Duration::ZERO))?;
         // SAFETY: SWP_NOACTIVATE applies even on the very first show. No
         // SetLayeredWindowAttributes call may interfere with per-pixel alpha.
         unsafe {
@@ -269,11 +271,7 @@ impl Overlay {
             };
             let (frame, pos) = self.render(anchor, &v.text)?;
             let elapsed = v.deadline.map_or(Duration::ZERO, |t| t.elapsed());
-            frame.present(
-                self.hwnd,
-                pos,
-                opacity(self.config.opacity_percent, elapsed),
-            )?;
+            frame.present(self.hwnd, pos, fade_alpha(elapsed))?;
             if let Some(v) = &mut self.visible {
                 v.frame = frame;
                 v.pos = pos;
@@ -309,7 +307,7 @@ impl Overlay {
             self.hide();
             return Ok(());
         }
-        let alpha = opacity(self.config.opacity_percent, elapsed);
+        let alpha = fade_alpha(elapsed);
         if let Err(error) = v.frame.present(self.hwnd, v.pos, alpha) {
             self.hide();
             return Err(error);
@@ -423,13 +421,13 @@ mod tests {
 
     #[test]
     fn quadratic_fade_is_monotone_and_bounded() {
-        assert_eq!(opacity(92, Duration::ZERO), 235);
-        assert_eq!(opacity(100, FADE / 2), 64);
-        assert_eq!(opacity(100, FADE), 0);
-        assert_eq!(opacity(100, FADE * 3), 0);
+        assert_eq!(fade_alpha(Duration::ZERO), 255);
+        assert_eq!(fade_alpha(FADE / 2), 64);
+        assert_eq!(fade_alpha(FADE), 0);
+        assert_eq!(fade_alpha(FADE * 3), 0);
         let mut prev = 255;
         for ms in 0..=165 {
-            let alpha = opacity(100, Duration::from_millis(ms));
+            let alpha = fade_alpha(Duration::from_millis(ms));
             assert!(alpha <= prev);
             prev = alpha;
         }
@@ -489,6 +487,7 @@ mod tests {
             assert_ne!(before, pixels(&osd));
             let config = Config {
                 duration_ms: 300,
+                opacity_percent: 25,
                 pos_y_percent: 25.0,
                 scale_percent: 130,
                 theme: Theme::Light,

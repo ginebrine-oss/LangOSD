@@ -40,6 +40,49 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    PositionX,
+    PositionY,
+    Size,
+    CornerRadius,
+    BackgroundOpacity,
+    Duration,
+    Theme,
+    Font,
+}
+
+impl Field {
+    // Slider positions 0..=100 are exactly representable as f32. Keep
+    // fractional positions from TOML distinct even if the thumb rounds them.
+    pub fn changed(self, c: &Config, d: &Config) -> bool {
+        match self {
+            Self::PositionX => c.pos_x_percent != d.pos_x_percent,
+            Self::PositionY => c.pos_y_percent != d.pos_y_percent,
+            Self::Size => c.scale_percent != d.scale_percent,
+            Self::CornerRadius => c.corner_radius_percent != d.corner_radius_percent,
+            Self::BackgroundOpacity => c.opacity_percent != d.opacity_percent,
+            Self::Duration => c.duration_ms != d.duration_ms,
+            Self::Theme => c.theme != d.theme,
+            Self::Font => c.font_family != d.font_family,
+        }
+    }
+
+    pub fn reset(self, c: &mut Config) {
+        let d = Config::default();
+        match self {
+            Self::PositionX => c.pos_x_percent = d.pos_x_percent,
+            Self::PositionY => c.pos_y_percent = d.pos_y_percent,
+            Self::Size => c.scale_percent = d.scale_percent,
+            Self::CornerRadius => c.corner_radius_percent = d.corner_radius_percent,
+            Self::BackgroundOpacity => c.opacity_percent = d.opacity_percent,
+            Self::Duration => c.duration_ms = d.duration_ms,
+            Self::Theme => c.theme = d.theme,
+            Self::Font => c.font_family = d.font_family,
+        }
+    }
+}
+
 impl Config {
     // Shared by the file reader, the writer and future GUI controls.
     pub fn validated(mut self) -> Self {
@@ -59,7 +102,7 @@ impl Config {
         if self.font_family.len() > 1024 || self.font_family.chars().any(char::is_control) {
             self.font_family.clear();
         }
-        self.opacity_percent = self.opacity_percent.clamp(40, 100);
+        self.opacity_percent = self.opacity_percent.clamp(25, 100);
         self
     }
 
@@ -180,6 +223,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn individual_resets_preserve_every_other_value() {
+        let d = Config::default();
+        let custom = Config {
+            pos_x_percent: 50.25,
+            pos_y_percent: 84.75,
+            scale_percent: 130,
+            corner_radius_percent: 100,
+            opacity_percent: 25,
+            duration_ms: 1250,
+            theme: Theme::Light,
+            font_family: "Consolas".into(),
+        };
+
+        let check = |field: Field, restore: fn(&mut Config, &Config)| {
+            assert!(!field.changed(&d, &d));
+            assert!(field.changed(&custom, &d));
+            let mut expected = custom.clone();
+            restore(&mut expected, &d);
+            let mut c = custom.clone();
+            field.reset(&mut c);
+            assert_eq!(c, expected);
+            assert!(!field.changed(&c, &d));
+        };
+        check(Field::PositionX, |c, d| c.pos_x_percent = d.pos_x_percent);
+        check(Field::PositionY, |c, d| c.pos_y_percent = d.pos_y_percent);
+        check(Field::Size, |c, d| c.scale_percent = d.scale_percent);
+        check(Field::CornerRadius, |c, d| {
+            c.corner_radius_percent = d.corner_radius_percent
+        });
+        check(Field::BackgroundOpacity, |c, d| {
+            c.opacity_percent = d.opacity_percent
+        });
+        check(Field::Duration, |c, d| c.duration_ms = d.duration_ms);
+        check(Field::Theme, |c, d| c.theme = d.theme);
+        check(Field::Font, |c, d| c.font_family = d.font_family.clone());
+    }
+
+    #[test]
     fn optional_font_is_validated_and_round_trips() {
         assert!(Config::parse("font_family = false").font_family.is_empty());
         assert!(
@@ -226,6 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn background_opacity_range_keeps_existing_configs() {
+        assert_eq!(Config::parse("").opacity_percent, 92);
+        for (input, expected) in [
+            (0, 25),
+            (24, 25),
+            (25, 25),
+            (30, 30),
+            (40, 40),
+            (92, 92),
+            (100, 100),
+            (101, 100),
+        ] {
+            let config = Config::parse(&format!("opacity_percent = {input}"));
+            assert_eq!(config.opacity_percent, expected);
+            assert_eq!(Config::parse(&config.encode()), config);
+        }
+    }
+
+    #[test]
     fn clamp_before_narrowing() {
         let c = Config::parse(
             "pos_x_percent = -11.0\npos_y_percent = 125\ncorner_radius_percent = 256\nduration_ms = -1\nscale_percent = 65536\nopacity_percent = -200",
@@ -238,7 +338,7 @@ mod tests {
                 c.scale_percent,
                 c.opacity_percent
             ),
-            (100, 300, 150, 40)
+            (100, 300, 150, 25)
         );
         let c = Config {
             scale_percent: 0,

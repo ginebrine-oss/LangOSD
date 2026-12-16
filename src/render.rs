@@ -222,6 +222,7 @@ impl Renderer {
         dpi: u32,
         radius: u8,
         light: bool,
+        background_percent: u8,
     ) -> Result<Frame> {
         let frame = Frame::new(size)?;
         let dpi = dpi as f32;
@@ -242,10 +243,13 @@ impl Renderer {
             dpiY: dpi,
             ..Default::default()
         };
+        // Supply straight RGBA to Direct2D. Its premultiplied target applies
+        // alpha once, including grayscale coverage at the glyph boundaries.
+        let alpha = f32::from(background_percent) / 100.0;
         let (bg, edge, fg) = if light {
-            (0xf7f7f8, color(0x000000, 0.12), 0x18191b)
+            (0xf7f7f8, color(0x000000, 0.12 * alpha), 0x18191b)
         } else {
-            (0x1e1f22, color(0xffffff, 0.14), 0xf3f4f6)
+            (0x1e1f22, color(0xffffff, 0.14 * alpha), 0xf3f4f6)
         };
         let shape = |inset: f32| {
             let r = (height * 0.5 * (radius as f32 / 100.0) - inset).max(0.0);
@@ -268,7 +272,7 @@ impl Renderer {
             target.BindDC(frame.dc, &bounds)?;
             target.SetDpi(dpi, dpi);
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let background = target.CreateSolidColorBrush(&color(bg, 1.0), None)?;
+            let background = target.CreateSolidColorBrush(&color(bg, alpha), None)?;
             let border = target.CreateSolidColorBrush(&edge, None)?;
             let foreground = target.CreateSolidColorBrush(&color(fg, 1.0), None)?;
             layout.SetMaxWidth(width)?;
@@ -334,6 +338,63 @@ mod tests {
     }
 
     #[test]
+    fn transparent_plate_preserves_opaque_text_and_antialiasing() -> Result<()> {
+        let renderer = Renderer::new()?;
+        for dpi in [96, 120, 144, 192] {
+            let size = SIZE {
+                cx: (100 * dpi / 96) as i32,
+                cy: (60 * dpi / 96) as i32,
+            };
+            let w = size.cx as usize;
+            let h = size.cy as usize;
+            for light in [false, true] {
+                for percent in [25, 40, 92, 100] {
+                    let (layout, _) = renderer.layout("UK", "", 1.0)?;
+                    let frame = renderer.draw(&layout, size, dpi, 35, light, percent)?;
+                    let pixels = frame.pixels().as_chunks::<4>().0;
+                    let alpha = (255.0 * f32::from(percent) / 100.0).round() as u8;
+                    let bg = pixels[h / 2 * w + w / 8];
+                    assert!(bg[3].abs_diff(alpha) <= 1, "{bg:?} at {percent}%");
+                    let rgb = if light { [248, 247, 247] } else { [34, 31, 30] };
+                    for (value, channel) in bg[..3].iter().zip(rgb) {
+                        let expected = (channel as f32 * f32::from(percent) / 100.0).round() as u8;
+                        assert!(value.abs_diff(expected) <= 1, "background {bg:?}");
+                    }
+                    let text = if light {
+                        [27, 25, 24, 255]
+                    } else {
+                        [246, 244, 243, 255]
+                    };
+                    let mut solid = 0;
+                    let mut smooth = 0;
+                    for (i, p) in pixels.iter().enumerate() {
+                        assert!(p[..3].iter().all(|c| *c <= p[3]));
+                        let (x, y) = (i % w, i / w);
+                        if (w / 5..4 * w / 5).contains(&x) && (h / 5..4 * h / 5).contains(&y) {
+                            solid += usize::from(*p == text);
+                            smooth += usize::from(p[3] > bg[3] && p[3] < 255);
+                        }
+                    }
+                    assert!(solid > 8, "no solid glyphs at {dpi} DPI, {percent}%");
+                    if percent < 100 {
+                        assert!(smooth > 0);
+                    }
+                    assert_eq!(pixels[0], [0; 4]);
+                    let edge = pixels[w / 2][3];
+                    let stroke = if light { 0.12 } else { 0.14 };
+                    let expected = f32::from(alpha)
+                        + (255.0 - f32::from(alpha)) * stroke * f32::from(percent) / 100.0;
+                    assert!(
+                        edge.abs_diff(expected.round() as u8) <= 2,
+                        "edge {edge} expected {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn premultiplied_corners_and_centered_ink() -> Result<()> {
         let renderer = Renderer::new()?;
         for dpi in [96, 120, 144, 192] {
@@ -341,7 +402,7 @@ mod tests {
             let h = (60 * dpi / 96) as i32;
             for light in [false, true] {
                 let (layout, _) = renderer.layout("UK", "", 1.0)?;
-                let frame = renderer.draw(&layout, SIZE { cx: w, cy: h }, dpi, 35, light)?;
+                let frame = renderer.draw(&layout, SIZE { cx: w, cy: h }, dpi, 35, light, 100)?;
                 let data = frame.pixels();
                 assert_eq!(&data[..4], &[0; 4]);
                 let bg = if light {

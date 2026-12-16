@@ -20,6 +20,19 @@ pub enum Click {
     Settings,
 }
 
+pub fn should_log_event(lp: LPARAM) -> bool {
+    matches!(
+        lp.0 as u16 as u32,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_RBUTTONDBLCLK
+            | WM_CONTEXTMENU
+    )
+}
+
 pub fn click(wp: WPARAM, lp: LPARAM) -> Option<Click> {
     let event = lp.0 as u16 as u32;
     let packed_id = (lp.0 >> 16) as u16 as u32;
@@ -135,6 +148,16 @@ impl Drop for Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_skips_mouse_moves_in_both_protocols() {
+        for high in [0, ICON_ID << 16] {
+            assert!(!should_log_event(LPARAM((high | WM_MOUSEMOVE) as isize)));
+            for event in [WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_CONTEXTMENU] {
+                assert!(should_log_event(LPARAM((high | event) as isize)));
+            }
+        }
+    }
 
     #[test]
     fn legacy_and_packed_notifications_emit_one_menu_per_click() {

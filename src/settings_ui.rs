@@ -4,7 +4,7 @@ use std::{mem::size_of, sync::OnceLock};
 
 use crate::{
     autostart,
-    config::{self, Config, Theme},
+    config::{self, Config, Field, Theme},
     instance,
     overlay::{self, Overlay},
     tray::{self, Tray},
@@ -14,9 +14,14 @@ use windows::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
+            WindowsAndMessaging::*,
+        },
     },
-    core::{Error, HSTRING, PCWSTR, Result, w},
+    core::{Error, HSTRING, PCWSTR, PWSTR, Result, w},
 };
 
 const SLIDERS: [(&str, i32, i32); 6] = [
@@ -24,7 +29,7 @@ const SLIDERS: [(&str, i32, i32); 6] = [
     ("Position Y", 0, 100),
     ("Size", 75, 150),
     ("Corner Radius", 0, 100),
-    ("Opacity", 40, 100),
+    ("Background Opacity", 25, 100),
     ("Duration", 6, 60),
 ];
 const SLIDER: i32 = 100;
@@ -40,7 +45,21 @@ const TITLE: u32 = WM_APP + 24;
 const RESTORE: u32 = WM_APP + 25;
 const OPEN: u32 = WM_APP + 26;
 const TRAY_MENU: u32 = WM_APP + 27;
-const WIDTH: i32 = 432;
+const WIDTH: i32 = 472;
+const LABEL_WIDTH: i32 = 146;
+const RESET_ROW: i32 = 500;
+const ROWS: [(i32, Field); 8] = [
+    (SLIDER, Field::PositionX),
+    (SLIDER + 1, Field::PositionY),
+    (SLIDER + 2, Field::Size),
+    (SLIDER + 3, Field::CornerRadius),
+    (SLIDER + 4, Field::BackgroundOpacity),
+    (SLIDER + 5, Field::Duration),
+    (THEME, Field::Theme),
+    (FONT, Field::Font),
+];
+const RESET_IDS: std::ops::Range<i32> = RESET_ROW..RESET_ROW + ROWS.len() as i32;
+const RESET_GLYPH: PCWSTR = w!("\u{e777}"); // Reset in Segoe MDL2 Assets
 const HEIGHT: i32 = 374;
 const LABEL_RIGHT: u32 = 2;
 const ETCHED_LINE: u32 = 0x10;
@@ -53,6 +72,56 @@ fn style() -> WINDOW_STYLE {
 }
 fn px(dip: i32, dpi: u32) -> i32 {
     (dip * dpi as i32 + 48) / 96
+}
+
+fn control_font(dpi: u32, height: i32, family: PCWSTR) -> Result<HFONT> {
+    // SAFETY: Win32 copies the face name. The caller owns the font.
+    unsafe {
+        let font = CreateFontW(
+            -px(height, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            family,
+        );
+        if font.is_invalid() {
+            return Err(Error::new(E_FAIL, "Cannot create settings font"));
+        }
+        Ok(font)
+    }
+}
+
+fn reset_button_font(dpi: u32, fallback: HFONT) -> HFONT {
+    let Ok(font) = control_font(dpi, 13, w!("Segoe MDL2 Assets")) else {
+        return fallback;
+    };
+    // SAFETY: CreateFontW can silently substitute a font. Check the private
+    // glyph in a temporary DC before using it on any buttons.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if !dc.is_invalid() {
+            let old = SelectObject(dc, font.into());
+            let mut glyph = u16::MAX;
+            let count =
+                GetGlyphIndicesW(dc, RESET_GLYPH, 1, &mut glyph, GGI_MARK_NONEXISTING_GLYPHS);
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            if count == 1 && glyph != u16::MAX && glyph != 0 {
+                return font;
+            }
+        }
+        let _ = DeleteObject(font.into());
+    }
+    fallback
 }
 
 struct Control {
@@ -77,15 +146,28 @@ pub struct Settings {
 struct Window {
     hwnd: HWND,
     font: HFONT,
+    reset_font: HFONT,
 }
+impl Window {
+    fn release_fonts(&mut self) {
+        // SAFETY: The controls were destroyed or switched to new fonts.
+        unsafe {
+            if !self.reset_font.is_invalid() && self.reset_font != self.font {
+                let _ = DeleteObject(self.reset_font.into());
+            }
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
+        }
+    }
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: Children no longer use the font after DestroyWindow.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(self.font.into());
-            }
+            self.release_fonts();
         }
     }
 }
@@ -152,6 +234,7 @@ impl Settings {
         let window = Window {
             hwnd,
             font: HFONT::default(),
+            reset_font: HFONT::default(),
         };
         // SAFETY: Scope the UIPI exceptions to this owner and three pointer-free
         // notifications. Never allow generic commands or internal menu actions.
@@ -213,8 +296,53 @@ impl Settings {
         Ok(hwnd)
     }
 
+    fn add_reset(&mut self, tips: HWND, id: i32, y: i32) -> Result<()> {
+        let row = ROWS
+            .iter()
+            .position(|&(control, _)| control == id)
+            .expect("known row");
+        let button = self.add(
+            RESET_ROW + row as i32,
+            w!("BUTTON"),
+            "",
+            WS_TABSTOP,
+            [426, y, 26, 25],
+        )?;
+        // TTF_SUBCLASS relays mouse events without a Rust callback. The
+        // tooltip borrows this static string for the lifetime of the owner.
+        let tool = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+            hwnd: self.window.hwnd,
+            uId: button.0 as usize,
+            lpszText: PWSTR(w!("Reset to default").0.cast_mut()),
+            ..Default::default()
+        };
+        if send(tips, TTM_ADDTOOLW, 0, (&raw const tool) as isize) == 0 {
+            return Err(Error::new(E_FAIL, "Cannot attach reset tooltip"));
+        }
+        Ok(())
+    }
+
     fn build(&mut self, osd: &Overlay) -> Result<()> {
         self.fonts = osd.families()?;
+        // SAFETY: Windows destroys this owned popup with the settings window.
+        let tips = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                TOOLTIPS_CLASSW,
+                w!(""),
+                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                Some(self.window.hwnd),
+                None,
+                None,
+                None,
+            )?
+        };
         for (i, (label, lo, hi)) in SLIDERS.iter().enumerate() {
             let i = i as i32;
             let y = 16 + i * 35;
@@ -223,14 +351,14 @@ impl Settings {
                 w!("STATIC"),
                 label,
                 WINDOW_STYLE(0),
-                [20, y + 4, 111, 23],
+                [20, y + 4, LABEL_WIDTH, 23],
             )?;
             let slider = self.add(
                 SLIDER + i,
                 TRACKBAR_CLASSW,
                 "",
                 WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
-                [128, y, 216, 27],
+                [170, y, 180, 27],
             )?;
             send(slider, TBM_SETRANGE, 1, (*lo | (*hi << 16)) as isize);
             send(slider, TBM_SETPAGESIZE, 0, if i == 5 { 2 } else { 5 });
@@ -239,8 +367,9 @@ impl Settings {
                 w!("STATIC"),
                 "",
                 WINDOW_STYLE(LABEL_RIGHT),
-                [346, y + 4, 66, 23],
+                [352, y + 4, 62, 23],
             )?;
+            self.add_reset(tips, SLIDER + i, y)?;
         }
         let combo = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
         for (id, label, y) in [(THEME, "Theme", 230), (FONT, "Font", 267)] {
@@ -249,9 +378,10 @@ impl Settings {
                 w!("STATIC"),
                 label,
                 WINDOW_STYLE(0),
-                [20, y + 4, 107, 23],
+                [20, y + 4, LABEL_WIDTH, 23],
             )?;
-            self.add(id, w!("COMBOBOX"), "", combo, [128, y, 284, 260])?;
+            self.add(id, w!("COMBOBOX"), "", combo, [170, y, 244, 260])?;
+            self.add_reset(tips, id, y)?;
         }
         for name in ["System", "Dark", "Light"] {
             self.add_item(THEME, name)?;
@@ -279,7 +409,7 @@ impl Settings {
             w!("BUTTON"),
             "Reset to Defaults",
             WS_TABSTOP,
-            [262, 326, 150, 32],
+            [WIDTH - 170, 326, 150, 32],
         )?;
         Ok(())
     }
@@ -332,32 +462,26 @@ impl Settings {
             )?;
             let icon = tray::icon(GetSystemMetricsForDpi(SM_CXSMICON, dpi))?;
             send(hwnd, WM_SETICON, 0, icon.0 as isize);
-            let font = CreateFontW(
-                -unit(14),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            if font.is_invalid() {
-                return Err(Error::new(E_FAIL, "Cannot create settings font"));
-            }
+
+            let font = control_font(dpi, 14, w!("Segoe UI"))?;
+            let reset_font = reset_button_font(dpi, font);
             for c in &self.controls {
-                send(c.hwnd, WM_SETFONT, font.0 as usize, 0);
+                let face = if RESET_IDS.contains(&c.id) {
+                    let glyph = if reset_font == font {
+                        w!("↺")
+                    } else {
+                        RESET_GLYPH
+                    };
+                    let _ = SetWindowTextW(c.hwnd, glyph);
+                    reset_font
+                } else {
+                    font
+                };
+                send(c.hwnd, WM_SETFONT, face.0 as usize, 0);
             }
-            if !self.window.font.is_invalid() {
-                let _ = DeleteObject(self.window.font.into());
-            }
+            self.window.release_fonts();
             self.window.font = font;
+            self.window.reset_font = reset_font;
             for c in &self.controls {
                 let [x, y, w, h] = c.bounds.map(unit);
                 MoveWindow(c.hwnd, x, y, w, h, true)?;
@@ -419,12 +543,37 @@ impl Settings {
         Ok(())
     }
 
+    fn sync_resets(&self) {
+        let defaults = Config::default();
+        let mut any = false;
+        // SAFETY: All controls are owned by this UI thread. Inspect the
+        // child's own style because its parent may still be hidden on open.
+        unsafe {
+            for (i, &(control, field)) in ROWS.iter().enumerate() {
+                let changed = field.changed(&self.config, &defaults);
+                any |= changed;
+                let button = self.control(RESET_ROW + i as i32);
+                let visible = GetWindowLongW(button, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+                if changed != visible {
+                    if !changed && GetFocus() == button {
+                        let _ = SetFocus(Some(self.control(control)));
+                    }
+                    let _ = ShowWindow(button, if changed { SW_SHOWNA } else { SW_HIDE });
+                }
+            }
+            let reset = self.control(RESET);
+            if !any && GetFocus() == reset {
+                let _ = SetFocus(Some(self.control(SLIDER)));
+            }
+            let _ = EnableWindow(reset, any);
+        }
+    }
+
     fn sync_start(&self) {
         let status = autostart::enabled();
         let check = self.control(START);
         unsafe {
-            let _ =
-                windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check, status.is_ok());
+            let _ = EnableWindow(check, status.is_ok());
         }
         send(check, BM_SETCHECK, usize::from(status.unwrap_or(false)), 0);
     }
@@ -438,6 +587,7 @@ impl Settings {
         self.title();
         if !self.open {
             self.sync()?;
+            self.sync_resets();
             self.layout(first)?;
         }
         // SAFETY: Only an explicit settings request activates this window.
@@ -499,6 +649,7 @@ impl Settings {
             _ => unreachable!(),
         }
         self.value_label(i, pos)?;
+        self.sync_resets();
         self.dirty = true;
         if end {
             self.save();
@@ -549,10 +700,15 @@ impl Settings {
                 self.config = Config::default();
                 self.sync()?;
             }
+            (id, BN_CLICKED) if RESET_IDS.contains(&id) => {
+                ROWS[(id - RESET_ROW) as usize].1.reset(&mut self.config);
+                self.sync()?;
+            }
             (START, BN_CLICKED) => {
                 let checked = send(self.control(START), BM_GETCHECK, 0, 0) == 1;
-                if let Err(e) = autostart::set(checked) {
-                    trace!("[error] startup: {e}");
+                let result = autostart::set(checked);
+                trace!("[autostart] enabled={checked} result={result:?}");
+                if result.is_err() {
                     alert(
                         self.window.hwnd,
                         w!("Could not update the Windows startup entry."),
@@ -564,6 +720,7 @@ impl Settings {
             (id, _) if id == IDCANCEL.0 => return self.close(osd),
             _ => return Ok(()),
         }
+        self.sync_resets();
         self.dirty = true;
         self.save();
         self.apply_frame(osd)
@@ -574,7 +731,10 @@ impl Settings {
         if msg.hwnd == hwnd {
             match msg.message {
                 m if m == self.show_msg || m == OPEN => self.open(osd)?,
-                RESTORE => self.tray.restore(),
+                RESTORE => {
+                    trace!("[tray] TaskbarCreated");
+                    self.tray.restore();
+                }
                 WM_TIMER if msg.wParam.0 == LIVE_FRAME && self.frame_pending => {
                     self.apply_frame(osd)?
                 }
@@ -624,16 +784,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // enter a modal menu here. Both sent and dispatched callbacks
             // become a single private event handled by the outer UI loop.
             tray::CALLBACK => {
-                trace!(
-                    "[tray] wparam={:#x} loword={:#x} hiword={:#x} lparam={:#x} loword={:#x} hiword={:#x} send_flags={:#x}",
-                    wp.0,
-                    wp.0 as u16,
-                    (wp.0 >> 16) as u16,
-                    lp.0,
-                    lp.0 as u16,
-                    (lp.0 >> 16) as u16,
-                    InSendMessageEx(None)
-                );
+                if tray::should_log_event(lp) {
+                    trace!(
+                        "[tray] wparam={:#x} loword={:#x} hiword={:#x} lparam={:#x} loword={:#x} hiword={:#x} send_flags={:#x}",
+                        wp.0,
+                        wp.0 as u16,
+                        (wp.0 >> 16) as u16,
+                        lp.0,
+                        lp.0 as u16,
+                        (lp.0 >> 16) as u16,
+                        InSendMessageEx(None)
+                    );
+                }
                 match tray::click(wp, lp) {
                     Some(tray::Click::Settings) => (OPEN, 0),
                     Some(tray::Click::Menu) => (TRAY_MENU, 0),
@@ -710,6 +872,7 @@ mod tests {
             let owner = Window {
                 hwnd,
                 font: HFONT::default(),
+                reset_font: HFONT::default(),
             };
             let handle = hwnd.0 as usize;
             // SendNotifyMessageW from a different thread reproduces the
@@ -759,7 +922,42 @@ mod tests {
     #[test]
     fn controls_fit_at_supported_scales() {
         for dpi in [96, 120, 144, 192] {
-            assert!(px(346, dpi) + px(66, dpi) < px(WIDTH, dpi));
+            // SAFETY: Restore the original selection before releasing the
+            // same font used by layout. No physical monitor change required.
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                assert!(!dc.is_invalid());
+                let font = control_font(dpi, 14, w!("Segoe UI")).unwrap();
+                let old = SelectObject(dc, font.into());
+                let labels = SLIDERS.iter().map(|&(label, _, _)| (label, LABEL_WIDTH));
+                for (text, width) in labels.chain([
+                    ("Theme", LABEL_WIDTH),
+                    ("Font", LABEL_WIDTH),
+                    ("3000 ms", 62),
+                    ("150%", 62),
+                    ("Reset to Defaults", 140),
+                    ("Start with Windows", 180),
+                ]) {
+                    let mut size = windows::Win32::Foundation::SIZE::default();
+                    assert!(
+                        GetTextExtentPoint32W(
+                            dc,
+                            &text.encode_utf16().collect::<Vec<_>>(),
+                            &mut size
+                        )
+                        .as_bool()
+                    );
+                    assert!(
+                        size.cx <= px(width, dpi) && size.cy <= px(23, dpi),
+                        "{text} at {dpi} DPI"
+                    );
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                let _ = DeleteDC(dc);
+            }
+            assert!(px(352, dpi) + px(62, dpi) < px(426, dpi));
+            assert!(px(426, dpi) + px(26, dpi) < px(WIDTH, dpi));
             assert!(px(326, dpi) + px(32, dpi) < px(HEIGHT, dpi));
             assert!(px(16 + 5 * 35, dpi) + px(27, dpi) < px(230, dpi));
         }
