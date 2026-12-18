@@ -14,9 +14,11 @@ LangOSD runs in the Windows tray. When you switch keyboard layouts, a small lang
 ![Portable, 525 KiB](https://img.shields.io/badge/Portable-525%20KiB-23775F)
 [![MIT License](https://img.shields.io/badge/License-MIT-6755A6)](LICENSE)
 
-<img src="docs/media/default.png" width="30%" alt="Default dark LangOSD indicator showing EN"> <img src="docs/media/demo-crop.gif" width="66%" alt="Close-up of a customized translucent indicator changing language and fading out">
+<img src="docs/media/demo-crop.gif" width="800" alt="Close-up of a customized translucent indicator changing language and fading out"><br>
+<sub>Custom colors, scale, and opacity in motion</sub>
 
-<sub>Default appearance on the left · Custom colors and opacity in motion on the right</sub>
+<img src="docs/media/default.png" width="240" alt="Default dark LangOSD indicator showing EN"><br>
+<sub>Default out-of-the-box appearance, for reference</sub>
 
 **[Download for Windows x64](https://github.com/ginebrine-oss/LangOSD/releases/latest)** · [Settings](#settings) · [Benchmarks](#benchmarks) · [Build from source](#build-from-source)
 
@@ -51,6 +53,8 @@ LangOSD runs in the Windows tray. When you switch keyboard layouts, a small lang
 
 Open **LangOSD Settings** to pin a live preview. Switch layouts to check the lettering, or drag Settings to a different monitor to move the preview with it. Close Settings to return to timed notifications.
 
+[![LangOSD Settings in dark mode with a customized UK preview near the bottom of the screen](docs/media/settings.png)](docs/media/settings.png)
+
 | Layout & Timing | Appearance |
 | --- | --- |
 | Position X and Y, size, corner radius and duration | Background opacity, theme, font, text and background colors, and border |
@@ -61,13 +65,6 @@ Both Windows 11–style cards update live when you change the system theme (ligh
 - Click a color swatch for the native Windows picker, enter a hex value like `#E7F8F8`, or clear the field for automatic colors. Lowering background opacity keeps the letters opaque.
 - Use any of the **11 individual reset buttons** or **Reset to Defaults**. Startup is a separate preference.
 - **Start with Windows** checks the current executable path in the per-user `Run` entry and the Task Manager state in `Explorer\StartupApproved\Run` whenever Settings opens. If Task Manager disabled startup, the checkbox reflects that.
-
-<details>
-<summary>View Settings and the pinned preview on a Windows desktop</summary>
-
-[![LangOSD Settings in dark mode with a customized UK preview near the bottom of the screen](docs/media/settings.png)](docs/media/settings.png)
-
-</details>
 
 <details>
 <summary>Configuration file, defaults and allowed values</summary>
