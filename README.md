@@ -103,7 +103,9 @@ Private working set stayed **below 5 MiB** in all six scenarios. These measureme
 
 **Test setup** · Release build, 150% scaling (144 DPI), 16 logical processors. An isolated profile used 850 ms duration, 82% size and 57% background opacity. Win32 API samples were taken every 15–31 ms.
 
-Memory is in **MiB**. CPU is a percentage of **one logical processor**. The 35.47% reading during slider movement corresponds to about **2.22% of total CPU** on this system. Paired readings are shown in their recorded order.
+Memory is in **MiB**. CPU usage is relative to **one logical processor**. The 35.47% peak while dragging sliders corresponds to about **2.22% of total CPU** on this system.
+
+For memory and CPU, paired values show **average / peak**. Idle CPU usage is shown as a range (0.00–0.26%).
 
 | Scenario | Private WS | Total WS | CPU (%) | Handles | GDI | USER |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
