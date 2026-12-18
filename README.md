@@ -1,215 +1,184 @@
-# LangOSD · Фікс 3.6
+<div align="center">
 
-LangOSD показує поточну мову введення поверх вікна після зміни розкладки. Для щоденного запуску достатньо відкрити `C:\Users\user\Desktop\rust_dev\target\release\langosd.exe` у Провіднику. Повторний запуск відкриває налаштування. Для виходу виберіть **Exit** у меню іконки LangOSD в області сповіщень.
+# LangOSD
 
-## 1. Запуск і меню трею
+**See your keyboard language the moment you switch.**
 
-Перед тестом завершіть попередній екземпляр через **Exit** у треї. Якщо залишити стару версію відкритою, запуск нового файлу лише покаже налаштування старого процесу. Перед тестуванням після перезавантаження звірте шлях автозапуску в розділі 4.
+LangOSD runs in the Windows tray. When you switch keyboard layouts, a small language code appears over your work and fades away.
 
-Для перевірок натисніть **Win + R**, введіть `powershell` і натисніть **Enter**. Звичайних прав достатньо. Виконуйте блоки в одному вікні PowerShell.
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
+![Rust 2024](https://img.shields.io/badge/Rust-2024-B45332)
+![Win32 + Direct2D](https://img.shields.io/badge/Win32-%2B%20Direct2D-336C82)
+![Portable, 525 KiB](https://img.shields.io/badge/Portable-525%20KiB-23775F)
+[![MIT License](https://img.shields.io/badge/License-MIT-6755A6)](LICENSE)
 
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$exe = 'C:\Users\user\Desktop\rust_dev\target\release\langosd.exe'
-$osd = Start-Process -FilePath $exe -PassThru
-Start-Sleep -Milliseconds 800
-Get-Process -Id $osd.Id | Select-Object Id, ProcessName, Path
+<img src="docs/media/default.png" width="30%" alt="Default dark LangOSD indicator showing EN"> <img src="docs/media/demo-crop.gif" width="66%" alt="Close-up of a customized translucent indicator changing language and fading out">
+
+<sub>Default appearance on the left · Custom colors and opacity in motion on the right</sub>
+
+**[Download for Windows x64](https://github.com/ginebrine-oss/LangOSD/releases/latest)** · [Settings](#settings) · [Benchmarks](#benchmarks) · [Build from source](#build-from-source)
+
+</div>
+
+## Get started
+
+1. Download **`langosd.exe`** from [GitHub Releases](https://github.com/ginebrine-oss/LangOSD/releases). Keep it in a folder of your choice and run it. No installer or administrator privileges required.
+2. Focus a text editor and switch layouts with **Win + Space** or your usual shortcut. The new language appears near the bottom of the active monitor.
+3. Double-click the tray icon to open **Settings**. Right-click for **Settings**, **Logs** or **Exit**. Launching the executable again opens Settings in the running instance.
+
+> [!TIP]
+> If you use **Start with Windows**, put the executable in its permanent location first. If you move it later, enable startup again from the new location.
+
+## How it behaves
+
+- **Keep typing.** The topmost overlay lets clicks pass through and never takes keyboard focus. It adjusts its width to the text, holds for 900 ms by default, then fades over 160 ms.
+- **Switch apps quietly.** Use **Alt + Tab** to switch windows and the old indicator disappears. A different layout in the new window won’t trigger a notification. Choosing a language from the taskbar flyout shows the change once you return to the same editor. Cancelling is silent.
+- **Follow the active window.** LangOSD uses the monitor's work area and per-monitor DPI (PerMonitorV2), including on desktops with mixed scaling.
+- **Pick up where you left off.** After sleep or an unlock following **Win + L**, power and WTS session notifications reset layout tracking. The tray icon returns when `explorer.exe` restarts.
+
+<details>
+<summary>Watch a layout switch on the full desktop</summary>
+
+<div align="center">
+  <img src="docs/media/demo-full.gif" width="800" alt="Full Windows desktop showing the language indicator above the taskbar during layout changes">
+</div>
+
+</details>
+
+## Settings
+
+Open **LangOSD Settings** to pin a live preview. Switch layouts to check the lettering, or drag Settings to a different monitor to move the preview with it. Close Settings to return to timed notifications.
+
+| Layout & Timing | Appearance |
+| --- | --- |
+| Position X and Y, size, corner radius and duration | Background opacity, theme, font, text and background colors, and border |
+
+Both Windows 11–style cards update live when you change the system theme (light or dark) or accent color. The overlay has its own **System**, **Dark** and **Light** options.
+
+- Drag a slider or type an exact value. Press **Enter** or leave the field to apply it. **Esc** cancels a pending edit.
+- Click a color swatch for the native Windows picker, enter a hex value like `#E7F8F8`, or clear the field for automatic colors. Lowering background opacity keeps the letters opaque.
+- Use any of the **11 individual reset buttons** or **Reset to Defaults**. Startup is a separate preference.
+- **Start with Windows** checks the current executable path in the per-user `Run` entry and the Task Manager state in `Explorer\StartupApproved\Run` whenever Settings opens. If Task Manager disabled startup, the checkbox reflects that.
+
+<details>
+<summary>View Settings and the pinned preview on a Windows desktop</summary>
+
+[![LangOSD Settings in dark mode with a customized UK preview near the bottom of the screen](docs/media/settings.png)](docs/media/settings.png)
+
+</details>
+
+<details>
+<summary>Configuration file, defaults and allowed values</summary>
+
+On first launch, LangOSD creates `%APPDATA%\LangOSD\config.toml`. Preferences live in your Windows profile and changes in Settings are saved automatically. For manual edits, exit via the tray, edit the file and relaunch.
+
+```toml
+pos_x_percent = 50.0          # 0–100, left to right
+pos_y_percent = 85.0          # 0–100, top to bottom
+corner_radius_percent = 35    # 0–100
+duration_ms = 900             # 300–3000, before the fade
+scale_percent = 100           # 75–150
+opacity_percent = 92          # 25–100, background only
+theme = "system"              # system, dark or light
+font_family = ""              # Segoe UI Variable Display, falling back to Segoe UI
+font_color = ""               # automatic, RRGGBB or #RRGGBB
+background_color = ""         # automatic, RRGGBB or #RRGGBB
+show_border = true
 ```
 
-- Перед першим відкриттям **Settings** перемкніть режим програм Windows між світлим і темним, змініть акцент і повторіть `Get-Process -Id $osd.Id`. Процес має залишитися активним. Тепер відкрийте форму й звірте кольори.
-- У списку очікується процес `langosd`. Окрема консоль не з’являється.
-- Знайдіть темну іконку з білим символом перекладу біля годинника. Якщо її приховано, розгорніть меню **∧**. Підказка має містити **LangOSD**.
-- Клацніть іконку правою кнопкою. У меню є **Settings**, **Logs**, роздільник і **Exit**. Клік за межами меню закриває його.
-- Відкрийте **Settings**. У верхньому рядку вікна має бути **LangOSD Settings**. Плашка показує мову активного вікна. Індикатор підтримує дво- і трилітерні коди. Якщо мову визначити не вдалося, з’явиться **??**.
-- Перевірте **Ctrl + Shift**, **Win + Пробіл** та зміну через панель завдань. Повторіть у Блокноті, залишивши Settings відкритими. Код має оновлюватися без згасання. Ширина враховує шрифт і новий текст. Після закриття Settings звичайний **Alt + Tab** знову не викликає плашку.
-- Закрийте вікно через **Esc**. Плашка зникне, іконка залишиться. Двічі клацніть іконку лівою кнопкою, щоб знову відкрити вікно.
+Missing keys use defaults. If the file cannot be parsed, LangOSD uses defaults in memory and leaves the original intact. On the next save it backs up the original as `config.toml.broken` before replacing the configuration atomically.
 
-## 2. Перевірка форми й живого прев’ю
+</details>
 
-У **Параметри Windows → Система → Дисплей** перевірте масштаб. За 150% він відповідає 144 DPI. Переконайтеся, що всі шість повзунків, числові поля, два списки, два зразки кольору, обидва прапорці й кнопки змінених рядків повністю видимі. Вікно має лише кнопку закриття. У картці **Layout & Timing** розташовані координати, розмір, радіус кутів і тривалість. У **Appearance** можна змінити прозорість, тему індикатора, шрифт, кольори й рамку. **Start with Windows** і **Reset to Defaults** розташовані під картками.
+## Logs and privacy
 
-Відкрийте **Settings** та **Logs** одночасно. У параметрах персоналізації Windows змініть режим програм і колір акценту. Обидва вікна мають оновити фон, текст і шапку без перезапуску. Перевірте акцент на заповненій частині повзунків і позначених прапорцях. Список **Theme** змінює лише індикатор. Перевірте, що під час зміни теми виділення й позиція прокручування журналу збереглися.
+Open **Logs** from the tray to see the latest **500 events** in a memory-only ring buffer. Toggle **Verbose** live, **Copy** the buffer, use **Save...** for an atomic snapshot export, or **Clear** the in-memory history.
 
-| Елемент | Перевірка |
-|---|---|
-| Position X | Перетягніть з 0% до 100%. Плашка має рухатися зліва направо в межах екрана. |
-| Position Y | Перетягніть з 0% до 100%. Плашка не перекриває панель завдань. |
-| Size | Перевірте 75%, 100% і 150%. Літери, плашка й відступи змінюються пропорційно. |
-| Corner Radius | При 0% кути прямі, при 100% форма нагадує пігулку. |
-| Background Opacity | На темній і світлій темах перевірте 25%, 40%, 92% та 100%. Змінюються тло й тонка рамка. Літери зберігають повну непрозорість, на краях немає темного ореолу. |
-| Duration | Стрілками на клавіатурі змініть тривалість з 900 до 950 ms. Стрілки на повзунку змінюють час на 50 мс. Поле приймає будь-яке ціле від 300 до 3000, зокрема 620. Прев’ю залишається закріпленим. Час перевіряйте після закриття вікна. |
-| Theme | Перемкніть **Dark → Light → System**. У режимі System плашка реагує на зміну режиму програм Windows без перезапуску. |
-| Font | Виберіть **Consolas**, потім **Impact** або **Cascadia Mono**, якщо вони встановлені. Перевірте форму літер і відступи. |
-| Font Color | Введіть `64e7db` і натисніть **Enter**. Очікується `#64E7DB`. Колір літер зміниться одразу. |
-| Background Color | Введіть `#101E38` і натисніть **Tab**. Перевірте нове тло при 25% і 100%. |
-| Show Border | Вимкніть рамку. Тло залишається згладженим. Скидання рядка повертає рамку. |
+Routine `INFO` and `VERBOSE` events cause **zero log writes to disk**. LangOSD automatically records `WARN`, `ERROR` and `PANIC` in `%APPDATA%\LangOSD\langosd.log`. If the next entry would push the file past **256 KiB**, LangOSD moves the current log to `langosd.log.old`, keeping one previous file.
 
-### Ввід чисел і кольорів
+Layout events include language codes, the window class and a handle. LangOSD does not log window titles or typed text. If the selected colors have a WCAG contrast ratio below **2:1**, it logs a warning and keeps your colors. The check uses the color pair before background transparency is applied.
 
-- Для кожного з шести чисел натисніть **Ctrl + A** і введіть значення без одиниці виміру. До завершення набору поле можна очистити. **Enter** або перехід до іншого поля застосовує значення, синхронізує повзунок і записує конфіг. Перевірте **Size** зі значеннями 120 та 999. Друге обмежиться до 150.
-- Порожнє числове поле або помилковий ввід повертає попереднє значення. **Esc** скасовує незавершену правку. За відсутності правки **Esc** закриває форму.
-- Клацніть квадрат кольору. Системна палітра відкриється з поточним RGB. Перевірте підтвердження нового кольору та скасування. Щоб повернути **Auto**, очистьте HEX-поле й натисніть **Enter** або скиньте рядок. В **Auto** перевірте зразки при зміні **Theme** та перемиканні світлого й темного режимів Windows з **Theme → System**.
-- Порожні або відсутні `font_color` та `background_color` означають **Auto**. Допустимі шість цифр HEX із необов’язковим `#`. Запис має формат `#RRGGBB`. Пошкоджений колір у файлі повертає в **Auto** лише відповідний рядок. Відсутній `show_border` означає `true`. Колір рамки залежить від яскравості тла.
+## Benchmarks
 
-Ключ `opacity_percent` зберіг назву та стандартне значення 92. Діапазон розширено до 25–100%. Direct2D малює фон із заданою альфою, пропорційно послаблює рамку й залишає пензель тексту непрозорим. Буфер використовує premultiplied alpha. Під час показу `SourceConstantAlpha` дорівнює 255. Після завершення **Duration** весь кадр згасає за 160 мс без повторного малювання тексту.
+Private working set stayed **below 5 MiB** in all six scenarios. These measurements describe one Windows 11 system. They can vary with fonts, display scaling and workload.
 
-Під час перетягування плашка має реагувати без відпускання миші. Ширина залежить від фактичного напису. Якщо **UK** у Consolas уміщується в базову ширину, рамка залишається тієї самої ширини. Для широкого напису DirectWrite додає до виміряної ширини два бічні відступи. Якщо плашка опинилася поверх форми, елементи під нею залишаються доступними для кліків.
+**Test setup** · Release build, 150% scaling (144 DPI), 16 logical processors. An isolated profile used 850 ms duration, 82% size and 57% background opacity. Win32 API samples were taken every 15–31 ms.
 
-Завершіть перетягування, закрийте вікно хрестиком і за бажанням перевірте збережений файл без редагування.
+Memory is in **MiB**. CPU is a percentage of **one logical processor**. The 35.47% reading during slider movement corresponds to about **2.22% of total CPU** on this system. Paired readings are shown in their recorded order.
 
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-Get-Content -LiteralPath (Join-Path $env:APPDATA 'LangOSD\config.toml') -Encoding UTF8
-```
+| Scenario | Private WS | Total WS | CPU (%) | Handles | GDI | USER |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold start | 1.56 / 1.64 | 13.38 / 14.08 | 2.84 / 3.05 | 189 | 13 | 9 |
+| Idle, 12 s | 1.64 | 14.08 | 0.00–0.26 | 189 | 13 | 9 |
+| OSD burst, 36 switches | 3.85 / 3.93 | 21.95 / 22.06 | 0.70 / 3.12 | 234 | 19 | 10 |
+| Settings + live preview, 244 slider moves | 4.43 / 4.69 | 26.92 / 27.35 | 8.02 / 35.47 | 268 | 52 | 73 |
+| Logs + Verbose + OSD, 36 switches | 4.75 / 4.79 | 27.54 / 27.58 | 1.75 / 10.82 | 268 | 60 | 82 |
+| Background, 5–10 s after closing windows | 4.78 | 27.59 | 0.00 | 268 | 53 | 78 |
 
-Файл автоматично створюється під час першого запуску. Якщо весь TOML пошкоджений або не декодується як UTF-8, програма використовує стандартні параметри. Перед першим перезаписом зберігає оригінальні байти поруч у `config.toml.broken` і пише **WARN**. Якщо резервну копію створити не вдалося, перезапис скасовується. Зміни записуються після завершення переміщення повзунка, підтвердження вводу чи кольору, зміни рамки, вибору зі списку, скидання або закриття за наявності незбережених змін. Порожнє чи відсутнє `font_family` відповідає **Default**. Використовується Segoe UI Variable Display або Segoe UI. Якщо сімейство недоступне, програма автоматично вибере стандартне.
+**Private WS** counts resident memory unique to LangOSD. **Total WS** also includes shared pages such as Windows graphics and text DLLs. The background figure includes UI resources retained for reopening Settings and Logs.
 
-## 3. Повторний запуск і скидання
+**Resource stress test** · 0 GDI or USER object leaks observed over 36 open/close cycles. Counts after warm-up and at the end were unchanged — **GDI 49 → 49** and **USER 81 → 81**.
 
-Залиште запущеним перший екземпляр із розділу 1. Переконайтеся, що окремий `--preview` зараз закритий. Виконайте блок.
+## Architecture and performance
 
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$second = Start-Process -FilePath 'C:\Users\user\Desktop\rust_dev\target\release\langosd.exe' -PassThru
-$second.WaitForExit()
-$second.ExitCode
-Get-Process -Name langosd | Select-Object Id, Path
-```
+LangOSD uses Rust, Win32, Direct2D and DirectWrite without a GUI framework, Electron, WebView2 or .NET. The v1.0.0 x64 release ships as a single portable executable weighing **525 KiB (537,600 bytes)**. [Cargo's MSVC configuration](.cargo/config.toml) links the CRT statically. The release import table has no `VCRUNTIME140.dll` dependency.
 
-Очікується код **0**, один фоновий процес із попереднім Id, одна іконка й відкрита форма. Запустіть файл ще раз із Провідника, коли форма вже відкрита. Вона має вийти на передній план без створення іншої форми.
+- **Detection.** Every 60 ms, the [detector](src/detector.rs) identifies the focused input thread and reads its layout with `GetKeyboardLayout`. Windows supplies the two- or three-letter ISO 639 code via `LCIDToLocaleName` and `GetLocaleInfoEx`. No hardcoded language list is needed. An unresolved code displays as `??`.
+- **Drawing.** [DirectWrite](src/render.rs) measures the glyphs and Direct2D draws the frame. The [overlay](src/overlay.rs) reuses that frame throughout the quadratic fade, changing only `SourceConstantAlpha` in `UpdateLayeredWindow`.
+- **Native controls.** [Custom painting](src/ui_theme.rs) uses stock GDI brushes and pens (`DC_BRUSH` and `DC_PEN`), so painting the controls allocates no new GDI objects. Rapid slider changes share a 15 ms preview timer.
 
-Обидва способи скидання одразу записують конфіг. Щоб зберегти свої значення, перед тестуванням зробіть резервну копію.
+<details>
+<summary>Window lifetime, event delivery, logging and build-time optimizations</summary>
+
+- **Window lifetime.** [Settings](src/settings_ui.rs) creates controls on demand (`Empty → Ready → Open`). If construction fails, it rolls back the tooltip, child controls and font list before a retry. Closing Settings or Logs hides the window with `SW_HIDE` for reuse.
+- **Nested message loops.** [The event queue](src/events.rs) stores payloads separately from `WM_NULL` wake-ups. The outer UI loop can still process a dialog result even if a nested Windows message loop consumed the notification.
+- **Diagnostics.** [Logs](src/logs_ui.rs) batches updates every 125 ms while visible and skips unchanged snapshots. The [logger](src/logger.rs) starts its background writer on the first `WARN` or `ERROR`. The panic hook writes synchronously because release builds use `panic = "abort"`.
+- **Build-time work.** [build.rs](build.rs) generates a 256-entry sRGB linearization table for WCAG luminance calculations. This saved **11.5 KiB** in the measured comparison with runtime `powf`. It also takes the package version from [Cargo.toml](Cargo.toml) and generates the Windows `VERSIONINFO` and four-part manifest version from the same source.
+
+</details>
+
+## Scope & limitations
+
+- With 60 ms polling, a switch and immediate reversal can fall between samples.
+- Exclusive fullscreen games may cover the overlay. Windowed or borderless mode is a better fit.
+- IME submodes can change without a new keyboard layout handle, so they may produce no notification.
+- Two layouts for the same language can trigger a change yet display the same code, such as `EN` for both US and UK English.
+
+## Build from source
+
+Use a recent stable Rust MSVC toolchain (2024 edition), Visual Studio Build Tools with C++ support and a Windows SDK containing `rc.exe`. Run these commands in PowerShell from the repository root.
 
 ```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$cfg = Join-Path $env:APPDATA 'LangOSD\config.toml'
-Copy-Item -LiteralPath $cfg -Destination "$cfg.$(Get-Date -Format 'yyyyMMdd-HHmmss').bak"
-```
-
-1. Запам’ятайте стан **Start with Windows**. Якщо **Reset to Defaults** активна, натисніть її. Очікуються X 50%, Y 85%, Size 100%, Corner Radius 35%, Background Opacity 92%, Duration 900 ms, Theme System, Font Default, обидва кольори Auto та ввімкнена Show Border. Праворуч немає стрілок, загальна кнопка неактивна.
-2. Змініть X і поверніть повзунок на 50%. Повторіть для Y на 85%. Стрілка рядка та стан загальної кнопки змінюються ще під час перетягування. Інші елементи залишаються на місці.
-3. Змініть усі 11 параметрів. Наведіть курсор на стрілку, перевірте підказку **Reset to default**. Скидайте по одному, звіряючи індикатори, списки, прев’ю й файл із розділу 2. Після останнього скидання загальна кнопка має стати неактивною. **Start with Windows** зберігає свій стан.
-4. Знову змініть кілька полів і натисніть **Reset to Defaults**. Після повторного відкриття всі поля мають стандартні значення.
-
-Щоб повернути збережені параметри, завершіть LangOSD через **Exit**, скопіюйте резервну копію на місце `config.toml` і запустіть застосунок знову.
-
-## 4. Перевірка Start with Windows
-
-Прапорець показує, чи вказує запис LangOSD саме на запущений файл. Лапки та регістр шляху не впливають на порівняння. Для застарілого шляху прапорець вимкнений і в журналі є **INFO** про невідповідність. Запуск іншої збірки сам по собі шлях не змінює. Щоб лише звірити наявний шлях, виконайте команду з кроку 2. Якщо автозапуск уже налаштований і ви хочете зберегти його, пропустіть перемикання прапорця.
-
-Для переходу з debug на release завершіть debug через **Exit**, запустіть release із розділу 1, відкрийте **Settings**, увімкніть **Start with Windows**, якщо прапорець знятий. Звірте шлях командою з кроку 2 і залиште прапорець увімкненим для щоденної роботи.
-
-Для тесту з початково вимкненим автозапуском виконайте ці кроки.
-
-1. Увімкніть **Start with Windows**.
-2. У PowerShell виконайте обидва рядки.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LangOSD'
-```
-
-Очікуваний результат разом із лапками — `"C:\Users\user\Desktop\rust_dev\target\release\langosd.exe"`.
-
-3. Закрийте форму, відкрийте її знову й перевірте, що прапорець увімкнений. Тепер вимкніть **Start with Windows**.
-4. Виконайте перевірку видалення.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
-try { $null -eq $key -or $null -eq $key.GetValue('LangOSD') } finally { if ($key) { $key.Dispose() } }
-```
-
-Очікується **True**. Інші записи автозапуску залишаються без змін. Для постійного використання спочатку перенесіть готовий файл у постійну папку, завершіть поточну копію через **Exit**, запустіть файл із нового місця й лише тоді ввімкніть автозапуск.
-
-## 5. Виявлення розкладки та вихід
-
-1. Закрийте форму налаштувань. У Блокноті клацніть у текстовому полі, зачекайте секунду та кілька разів натисніть **Ctrl + Shift**. Очікується один показ на зміну. Перевірте згасання на 25% тла. Фон, рамка й літери мають зникати разом. Повторне перемикання під час згасання відразу відновлює чіткий текст і перезапускає відлік **Duration**.
-2. Повторіть у пошуку Провідника, «Параметрах», Paint із активним засобом введення тексту або Windows Terminal. Для перемикання можна також використати **Win + Пробіл**. Звірте код з індикатором Windows.
-3. Перемкніть мову через панель завдань мишею. Скасування без вибору та звичайні переходи через **Alt + Tab** мають бути тихими.
-4. Поки плашку видно, перейдіть до іншої програми. Старий код має зникнути. Для закріпленого прев’ю повторіть перехід із відкритими Settings. Прев’ю має залишитися. Перетягніть Settings на сусідній монітор з таким самим DPI та відпустіть кнопку миші. Плашка має перейти туди ж.
-5. Відкрийте меню трею довше за **Duration** й закрийте його. Прострочена плашка має зникнути одразу після повернення до основного циклу. Після сну та **Win + L** перевірте, що перша розкладка після повернення не викликає сповіщення.
-6. Клацніть іконку LangOSD правою кнопкою й виберіть **Exit**. Іконка та плашка мають зникнути. Перевірте завершення процесу з розділу 1.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$osd.WaitForExit(3000)
-Get-Process -Name langosd -ErrorAction SilentlyContinue
-```
-
-Очікується **True** і порожній список процесів. Якщо запущено окремий CLI-перегляд, він працюватиме незалежно від трею.
-
-## 6. Журнал подій
-
-Запустіть release за інструкцією з розділу 1. Клацніть іконку LangOSD правою кнопкою й виберіть **Logs**. Якщо **Settings** відкриті, закрийте їх для спостереження за звичайним показом і згасанням. Саме вікно **LangOSD Logs** не закріплює плашку.
-
-1. Перевірте стартові рядки з версією пакета, DPI, станом автозапуску й основними параметрами. Час місцевий, із датою та мілісекундами. **Verbose** вимкнено на кожному старті процесу.
-2. У Блокноті натисніть **Ctrl + Shift**. Очікується **INFO** зі старим і новим кодом мови, класом та ідентифікатором вікна. Аналітика не читає заголовки вікон. Перехід через **Alt + Tab** сам по собі не створює запис про зміну мови.
-3. Увімкніть **Verbose** і відтворіть проблему. З’являться подробиці про фокус, базову розкладку, перемальовування, згасання та кліки трею. Наведення миші не логується. Після перевірки вимкніть **Verbose**, щоб технічні рядки не витісняли важливі події.
-4. Змініть розмір вікна. Прокрутіть угору для читання старих подій. Поверніться вниз і зніміть виділення для автопрокрутки. Найстаріші рядки поступово вибувають під час заповнення буфера.
-5. **Ctrl + C** копіює виділення, **Ctrl + A** виділяє все. Кнопка **Copy** копіює весь журнал. Підтвердження **Copied** з’явиться в нижній панелі. **Save...** експортує знімок на момент натискання у файл UTF-8 з розширенням `.log` або `.txt`. Заміна цільового файла відбувається після успішного запису тимчасового файла в тій самій теці. **Exit** не чекає завершення експорту. Для підтвердження дочекайтеся **Saved**. Перед передаванням файлу перегляньте його вміст.
-6. **Clear** очищує історію в пам’яті. Файли залишаються на диску. **Esc** або **X** ховає вікно. Повторний вибір **Logs** відкриває те саме вікно. Для завершення програми виберіть **Exit**.
-
-### Перевірка контрасту
-
-Увімкніть **Verbose**, виберіть **Theme → System**, задайте **Font Color** `#ECF9F9`, залиште **Background Color** порожнім і вимкніть **Show Border**. Перемкніть Windows у світлий режим. У `[draw]` перевірте `fg=#ECF9F9 bg=#F7F7F8`, відсоток непрозорості та `border=off`. Для контрасту нижче 2:1 з’являється **WARN** `Low OSD contrast` навіть без Verbose. Розрахунок WCAG використовує RGB до накладання на робочий стіл. Повторні перемальовування, зміна позиції та прозорості з тією ж парою кольорів і темою не дублюють попередження. Кольори залишаються вибраними користувачем.
-
-### Що зберігається
-
-У пам’яті залишається до 500 останніх подій поточного процесу. Після його завершення вони зникають. Під час штатної роботи **INFO** та **VERBOSE** не записуються на диск автоматично. У разі помилки журналу програма продовжує працювати.
-
-**WARN**, **ERROR** та **PANIC** дописуються до `%APPDATA%\LangOSD\langosd.log`. Перед перевищенням 256 КіБ попередній файл замінює єдину резервну копію `langosd.log.old`. Загальний ліміт цих двох файлів становить 512 КіБ. Експортовані вручну знімки зберігаються окремо. Після перезапуску вікно показує нову сесію. Для перегляду збоїв попередньої сесії скористайтеся PowerShell.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-$log = Join-Path $env:APPDATA 'LangOSD\langosd.log'
-Get-Item -LiteralPath $log, "$log.old" -ErrorAction SilentlyContinue |
-    Select-Object Name, Length, LastWriteTime
-if (Test-Path -LiteralPath $log) {
-    Get-Content -LiteralPath $log -Encoding UTF8 -Tail 30
-}
-```
-
-Відсутність файлів за нормальної роботи очікувана. Запис конфігу під час редагування налаштувань працює окремо від діагностики.
-
-## 7. Консоль і збірка
-
-Для перевірки debug завершіть попередню копію через **Exit** і запустіть програму в PowerShell. Консоль дублює події з тим самим рівнем деталізації, що й **Logs**. У release консоль не створюється.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-& '.\target\debug\langosd.exe'
-```
-
-Щоб відкрити незалежне прев’ю без іконки, виконайте наступне. Для виходу натисніть **Ctrl + C** у цьому PowerShell.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
-& 'C:\Users\user\Desktop\rust_dev\target\debug\langosd.exe' --preview
-```
-
-Перед повторною збіркою закрийте всі копії, що використовують відповідні файли. Потрібні Rust MSVC, Visual Studio Build Tools і Windows SDK з `rc.exe`. Сценарій `build.rs` використовує шлях із змінної `RC` або шукає x64-компілятор ресурсів у Windows Kits. Ресурс 101 містить готову іконку `assets/app.ico` у розмірах 16, 24, 32, 48 і 256 px. Вихідний малюнок — `assets/FluentTranslate32Filled.svg` з [Fluent UI System Icons від Microsoft](https://github.com/microsoft/fluentui-system-icons/blob/main/LICENSE). Збірка не потребує SVG-рендерера. Статичне підключення MSVC CRT визначено в `.cargo\config.toml`.
-
-```powershell
-Set-Location -LiteralPath 'C:\Users\user\Desktop\rust_dev'
 cargo fmt --check
-cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo test desktop_smoke -- --ignored --nocapture
-cargo test gui_resources_smoke -- --ignored --nocapture
-cargo build
-cargo build --release
-(Get-Item -LiteralPath 'C:\Users\user\Desktop\rust_dev\target\release\langosd.exe').Length
+cargo build --release --locked
 ```
 
-Версія береться з `Cargo.toml`. Сценарій збірки підставляє її у шаблони `langosd.rc` та `langosd.manifest` у `OUT_DIR`. Щоб перевірити ресурс VERSIONINFO, виконайте у PowerShell
+The output is `target\release\langosd.exe`. Exit any copy running from that path before rebuilding. If the SDK is in a custom location, set `$env:RC` to the full path of `rc.exe`. The default test run skips two interactive desktop tests.
 
-```powershell
-(Get-Item -LiteralPath '.\target\release\langosd.exe').VersionInfo |
-    Select-Object FileVersion, ProductVersion, ProductName, FileDescription, OriginalFilename
-```
+## License
 
-Тест `gui_resources_smoke` запускайте окремо. Він багаторазово відкриває Settings і Logs, перемикає палітру в межах тестових вікон та порівнює кількість об’єктів GDI/USER після прогріву й наприкінці.
+[MIT License](LICENSE) · Copyright (c) 2026 ginebrine-oss
 
-Під час окремого інтерактивного тесту приблизно дві секунди не перемикайте вікна. Звичайні тести перевіряють формат команди автозапуску без зміни реального ключа Run.
+The [Translate icon](assets/FluentTranslate32Filled.svg) comes from [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons/blob/main/LICENSE) under the MIT License. Copyright (c) 2020 Microsoft Corporation.
+
+---
+
+<table>
+  <tr>
+    <td align="center" width="104">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/openai-white.svg">
+        <source media="(prefers-color-scheme: light)" srcset="docs/media/openai-black.svg">
+        <img src="docs/media/openai-black.svg" width="80" alt="OpenAI">
+      </picture>
+    </td>
+    <td>
+      <p><strong>GPT-6.3 Astra</strong><br>OpenAI · High reasoning effort</p>
+      <p>Developed through human–AI collaboration, with AI assistance in software architecture, implementation, animation design, performance optimization, debugging and documentation.</p>
+      <p>Human-directed development, real-device testing and release validation by ginebrine-oss.</p>
+      <p><sub>Independent open-source project. Not affiliated with or endorsed by OpenAI. The OpenAI logo is a trademark of OpenAI.</sub></p>
+    </td>
+  </tr>
+</table>
