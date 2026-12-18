@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/media/app-icon.png" width="72" height="72" alt="LangOSD tray icon">
+
 # LangOSD
 
 **See your keyboard language the moment you switch.**
